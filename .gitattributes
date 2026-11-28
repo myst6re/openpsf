@@ -1,0 +1,19 @@
+# Text files are stored and checked out with LF line endings on every
+# platform (Visual Studio, CMake, MSVC and MinGW all read LF).
+* text=auto eol=lf
+
+# Binary files, never converted
+*.bin    binary
+*.psf    binary
+*.minipsf binary
+*.psf2   binary
+*.minipsf2 binary
+*.psflib binary
+*.psf2lib binary
+*.zip    binary
+*.png    binary
+*.ico    binary
+*.dll    binary
+*.lib    binary
+*.a      binary
+*.exe    binary

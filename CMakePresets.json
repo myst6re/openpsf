@@ -11,20 +11,41 @@
         "strategy": "external"
       },
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
+        "CMAKE_BUILD_TYPE": "Release",
+        "PSFLIB_EXTERNAL_ZLIB": "OFF",
+        "USE_STATIC_MSVC_RUNTIME": "ON"
+      }
+    },
+    {
+      "name": "release-config-64-gnu",
+      "displayName": "Release Build (x64 GNU)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "architecture": {
+        "value": "x64",
+        "strategy": "external"
+      },
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "gcc",
+        "CMAKE_CXX_COMPILER": "g++",
+        "CMAKE_BUILD_TYPE": "Release",
+        "PSFLIB_EXTERNAL_ZLIB": "OFF",
+        "USE_STATIC_MSVC_RUNTIME": "ON"
       }
     },
     {
       "name": "debug-config",
       "displayName": "Debug Build",
       "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build",
+      "binaryDir": "${sourceDir}/build/${presetName}",
       "architecture": {
         "value": "x86",
         "strategy": "external"
       },
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug"
+        "CMAKE_BUILD_TYPE": "Debug",
+        "PSFLIB_EXTERNAL_ZLIB": "OFF",
+        "USE_STATIC_MSVC_RUNTIME": "ON"
       }
     }
   ]

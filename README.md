@@ -8,7 +8,9 @@ C++ API is defined in openpsf.h and C API is defined in openpsf_c.h.
 
 ```sh
 git submodule update --init
-cmake --build ./.build -j3
+cmake -B .build
+cmake --build .build -j3
+cmake --install .build --prefix .deploy
 ```
 
 ## Credits
@@ -19,4 +21,5 @@ PSF Decoder for foobar2000.
 Many thanks to its authors:
  - kode54 (maintainer of many foobar2000 plugins)
  - Neill Corlett (author of Highly Experimental)
- - And all project contributors 
+ - Nocash (author of psx-spx documentation and `no$psx`)
+ - And all project contributors
