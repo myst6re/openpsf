@@ -1,0 +1,425 @@
+#ifdef _WIN32
+# ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+# endif
+# include <winsock2.h>
+/* MinGW do not have any poll(), fix a warning with vlc_poll() */
+static inline int poll(struct pollfd *fds, unsigned nfds, int timeout)
+{
+    return WSAPoll(fds, nfds, timeout);
+}
+#endif
+
+#include <vlc_common.h>
+#include <vlc_plugin.h>
+#include <vlc_demux.h>
+#include <vlc_es.h>
+#include <vlc_block.h>
+#include <vlc_url.h>
+#include <vlc_meta.h>
+#include <vlc_charset.h>
+
+#include <openpsf/openpsf_c.h>
+
+// Not defined by every VLC 3.0 SDK (vlc_mtime.h of recent 3.0.x only)
+#ifndef VLC_TICK_FROM_MS
+#define VLC_TICK_FROM_MS(ms) ((vlc_tick_t)(ms) * (CLOCK_FREQ / 1000))
+#endif
+
+#define SAMPLES_PER_CHUNK 1024
+#define MAX_CHANNELS 2
+
+struct demux_sys_t {
+    PSF *handle;
+    es_out_id_t *es;
+    date_t pts;
+    vlc_tick_t duration;
+    uint64_t current_sample;
+    int channels;
+    int16_t pcm[SAMPLES_PER_CHUNK * MAX_CHANNELS];
+};
+
+static int Open(vlc_object_t *obj);
+static void Close(vlc_object_t *obj);
+static int Demux(demux_t *demux);
+static int Control(demux_t *demux, int query, va_list args);
+
+vlc_module_begin()
+    set_shortname("OpenPSF")
+    set_description("PSF decoder VLC plugin using OpenPSF")
+    set_capability("demux", 100)
+    add_shortcut("psf", "minipsf", "psf2", "minipsf2")
+    set_category(CAT_INPUT)
+    set_subcategory(SUBCAT_INPUT_DEMUX)
+    set_callbacks(Open, Close)
+    add_loadfile("openpsf-hebios-path", NULL, "hebios.bin path",
+                 "Path of the hebios.bin file. If not specified, will use ./hebios.bin relative to your PSF file", true)
+vlc_module_end()
+
+/*
+ * The emulator core (BIOS image and static tables) is process-wide and is
+ * initialized once: reloading it while another file is playing (VLC
+ * preparses files in other threads) would modify it under the running
+ * emulator. The first valid hebios.bin found is kept.
+ */
+static vlc_mutex_t core_lock = VLC_STATIC_MUTEX;
+static bool core_initialized = false;
+
+static bool InitializeCore(demux_t *demux, const char *filepath)
+{
+    vlc_mutex_lock(&core_lock);
+
+    if (!core_initialized) { // Search for ./hebios.bin
+        char *bios_path = var_InheritString(demux, "openpsf-hebios-path");
+        if (bios_path == NULL || *bios_path == '\0') {
+            const char *last_separator = strrchr(filepath, '/');
+#ifdef _WIN32
+            const char *last_backslash = strrchr(filepath, '\\');
+            if (last_backslash != NULL && (last_separator == NULL || last_backslash > last_separator)) {
+                last_separator = last_backslash;
+            }
+#endif
+            const size_t dir_length = last_separator != NULL ? (size_t)(last_separator - filepath) : 0;
+
+            free(bios_path);
+            bios_path = malloc(dir_length + sizeof("/hebios.bin"));
+            if (bios_path != NULL) {
+                if (last_separator != NULL) {
+                    memcpy(bios_path, filepath, dir_length);
+                    strcpy(bios_path + dir_length, "/hebios.bin");
+                } else {
+                    strcpy(bios_path, "hebios.bin");
+                }
+            }
+        }
+        if (bios_path != NULL) {
+            core_initialized = openpsf_initialize_psx_core(bios_path);
+            if (core_initialized) {
+                msg_Dbg(demux, "Using BIOS %s", bios_path);
+            }
+            free(bios_path);
+        }
+    }
+
+    const bool initialized = core_initialized;
+    vlc_mutex_unlock(&core_lock);
+    return initialized;
+}
+
+static int Open(vlc_object_t *obj)
+{
+    demux_t *demux = (demux_t *)obj;
+
+    const uint8_t *peek = NULL;
+    if (vlc_stream_Peek(demux->s, &peek, 4) < 4) {
+        return VLC_EGENERIC;
+    }
+
+    // PSF\01 or PSF\02 supported
+    if (memcmp(peek, "PSF", 3) != 0 || (peek[3] != 0x01 && peek[3] != 0x02)) {
+        return VLC_EGENERIC;
+    }
+
+    char *filepath = vlc_uri2path(demux->s->psz_url);
+
+    if (filepath == NULL) {
+        msg_Err(demux, "PSF needs a local filepath");
+        return VLC_EGENERIC;
+    }
+
+    // VLC paths are UTF-8
+    if (!InitializeCore(demux, filepath)) {
+        msg_Err(demux, "Cannot find a valid hebios.bin next to %s", filepath);
+        free(filepath);
+        return VLC_EGENERIC;
+    }
+
+    PSF *psf = openpsf_create();
+    if (unlikely(psf == NULL)) {
+        free(filepath);
+        return VLC_ENOMEM;
+    }
+
+    if (!openpsf_open(psf, filepath)) {
+        msg_Err(demux, "Cannot open PSF file %s: %s", filepath, openpsf_get_last_error(psf));
+        openpsf_destroy(psf);
+        free(filepath);
+        return VLC_EGENERIC;
+    }
+
+    free(filepath);
+
+    demux_sys_t *sys = malloc(sizeof(demux_sys_t));
+    if (unlikely(sys == NULL)) {
+        openpsf_destroy(psf);
+        return VLC_ENOMEM;
+    }
+
+    sys->handle = psf;
+    sys->current_sample = 0;
+    sys->channels = openpsf_get_channel_count(psf);
+
+    if (sys->channels <= 0 || sys->channels > MAX_CHANNELS) {
+        msg_Err(demux, "Unsupported channel count %d", sys->channels);
+        free(sys);
+        openpsf_destroy(psf);
+        return VLC_EGENERIC;
+    }
+
+    es_format_t fmt;
+    es_format_Init(&fmt, AUDIO_ES, VLC_CODEC_FL32);
+    fmt.audio.i_rate              = openpsf_get_sample_rate(psf);
+    fmt.audio.i_channels          = sys->channels;
+    fmt.audio.i_physical_channels = AOUT_CHANS_STEREO;
+    fmt.audio.i_bitspersample     = 32;
+    fmt.i_bitrate                 = fmt.audio.i_rate * fmt.audio.i_channels * fmt.audio.i_bitspersample;
+
+    sys->duration = CLOCK_FREQ * openpsf_get_sample_count(psf) / fmt.audio.i_rate;
+
+    sys->es = es_out_Add(demux->out, &fmt);
+    es_format_Clean(&fmt);
+
+    if (sys->es == NULL) {
+        free(sys);
+        openpsf_destroy(psf);
+        return VLC_ENOMEM;
+    }
+
+    date_Init(&sys->pts, openpsf_get_sample_rate(psf), 1);
+    date_Set(&sys->pts, VLC_TICK_0);
+
+    demux->p_sys      = sys;
+    demux->pf_demux   = Demux;
+    demux->pf_control = Control;
+
+    msg_Info(demux, "OpenPSF decoder initialized\n%s", openpsf_get_last_status(psf));
+
+    return VLC_SUCCESS;
+}
+
+static int Demux(demux_t *demux)
+{
+    demux_sys_t *sys = demux->p_sys;
+
+    const size_t bytes_per_sample = sizeof(float) * sys->channels;
+    const size_t buffer_size = SAMPLES_PER_CHUNK * bytes_per_sample;
+
+    block_t *block = block_Alloc(buffer_size);
+    if (unlikely(block == NULL)) {
+        return VLC_DEMUXER_EGENERIC;
+    }
+
+    int read_samples = openpsf_decode(sys->handle, sys->pcm, SAMPLES_PER_CHUNK);
+
+    if (read_samples == 0) {
+        block_Release(block);
+        return VLC_DEMUXER_EOF;
+    }
+
+    if (read_samples < 0) {
+        block_Release(block);
+        return VLC_DEMUXER_EGENERIC;
+    }
+
+    sys->current_sample += (uint64_t)read_samples;
+
+    // Highly Experimental mixes the voices at half scale: x2 (+6 dB) gives
+    // the console's output level. x2 is exact in float (a shift).
+    float *out = (float *)block->p_buffer;
+    const unsigned count = (unsigned)read_samples * sys->channels;
+    for (unsigned i = 0; i < count; i++) {
+        out[i] = (float)sys->pcm[i] * (2.0f / 32768.0f);
+    }
+
+    if (date_Get(&sys->pts) >= VLC_TICK_0 + sys->duration) {
+        block_Release(block);
+        return VLC_DEMUXER_EOF;
+    }
+
+    block->i_buffer = (unsigned)read_samples * bytes_per_sample;
+
+    block->i_pts = block->i_dts = date_Get(&sys->pts);
+    block->i_length = date_Increment(&sys->pts, (unsigned)read_samples) - block->i_pts;
+
+    es_out_SetPCR(demux->out, block->i_pts);
+    es_out_Send(demux->out, sys->es, block);
+
+    return VLC_DEMUXER_SUCCESS;
+}
+
+static char *TagToUTF8(demux_t *demux, PSF *psf, const char *value)
+{
+    VLC_UNUSED(demux);
+
+    if (value == NULL || *value == '\0') {
+        return NULL;
+    }
+
+    const char *utf8_tag = openpsf_get_tag(psf, "utf8");
+    const bool is_utf8 = (utf8_tag != NULL && *utf8_tag != '\0') || IsUTF8(value) != NULL;
+    char *converted = NULL;
+
+    if (!is_utf8) {
+        converted = FromCharset("", value, strlen(value));
+        if (converted == NULL) {
+            converted = FromCharset("CP1252", value, strlen(value));
+        }
+    }
+
+    if (converted == NULL) {
+        converted = strdup(value);
+        if (converted != NULL) {
+            EnsureUTF8(converted); /* replaces invalid sequences */
+        }
+    }
+    return converted;
+}
+
+static void SetMeta(demux_t *demux, vlc_meta_t *meta, vlc_meta_type_t type, const char *tag)
+{
+    demux_sys_t *sys = demux->p_sys;
+    char *value = TagToUTF8(demux, sys->handle, openpsf_get_tag(sys->handle, tag));
+    if (value != NULL) {
+        vlc_meta_Set(meta, type, value);
+        free(value);
+    }
+}
+
+static int SeekToTime(demux_t *demux, vlc_tick_t target_time)
+{
+    demux_sys_t *sys = demux->p_sys;
+
+    if (target_time < 0) {
+        target_time = 0;
+    }
+    if (sys->duration > 0 && target_time > sys->duration) {
+        target_time = sys->duration;
+    }
+
+    uint64_t sample_rate   = openpsf_get_sample_rate(sys->handle);
+    uint64_t target_sample = (uint64_t)target_time * sample_rate / CLOCK_FREQ;
+    uint64_t samples_to_skip = 0;
+
+    if (target_sample >= sys->current_sample) {
+        samples_to_skip = target_sample - sys->current_sample;
+    } else {
+        if (!openpsf_rewind(sys->handle)) {
+            return VLC_EGENERIC;
+        }
+        sys->current_sample = 0;
+        samples_to_skip = target_sample;
+    }
+
+    // openpsf_decode(NULL) may skip less than asked: loop until done or until the end of the song (0)
+    while (samples_to_skip > 0) {
+        const unsigned int chunk = samples_to_skip > (1u << 30) ? (1u << 30) : (unsigned int)samples_to_skip;
+        int skipped = openpsf_decode(sys->handle, NULL, chunk);
+        if (skipped < 0) {
+            return VLC_EGENERIC;
+        }
+        if (skipped == 0) {
+            break;
+        }
+        sys->current_sample += (uint64_t)skipped;
+        samples_to_skip -= (uint64_t)skipped;
+    }
+
+    // Position actually reached (earlier than the target if the song ended)
+    if (sys->current_sample < target_sample) {
+        target_time = (vlc_tick_t)(sys->current_sample * CLOCK_FREQ / sample_rate);
+    }
+    date_Set(&sys->pts, VLC_TICK_0 + target_time);
+    es_out_SetPCR(demux->out, date_Get(&sys->pts));
+
+    return VLC_SUCCESS;
+}
+
+static int Control(demux_t *demux, int query, va_list args)
+{
+    demux_sys_t *sys = demux->p_sys;
+
+    switch (query) {
+        case DEMUX_CAN_SEEK:
+            *va_arg(args, bool *) = true;
+            return VLC_SUCCESS;
+
+        case DEMUX_GET_LENGTH:
+            *va_arg(args, vlc_tick_t *) = sys->duration;
+            return VLC_SUCCESS;
+
+        case DEMUX_GET_TIME:
+            *va_arg(args, vlc_tick_t *) = date_Get(&sys->pts) - VLC_TICK_0;
+            return VLC_SUCCESS;
+
+        case DEMUX_SET_TIME: {
+            vlc_tick_t target_time = va_arg(args, vlc_tick_t);
+            return SeekToTime(demux, target_time);
+        }
+
+        case DEMUX_GET_POSITION: {
+            double *pos = va_arg(args, double *);
+            if (sys->duration > 0) {
+                *pos = (double)(date_Get(&sys->pts) - VLC_TICK_0) / (double)sys->duration;
+            } else {
+                *pos = 0.0;
+            }
+            return VLC_SUCCESS;
+        }
+
+        case DEMUX_SET_POSITION: {
+            double pos = va_arg(args, double);
+            if (sys->duration <= 0) {
+                return VLC_EGENERIC;
+            }
+            vlc_tick_t target_time = (vlc_tick_t)(pos * (double)sys->duration);
+            return SeekToTime(demux, target_time);
+        }
+
+        case DEMUX_CAN_PAUSE:
+        case DEMUX_CAN_CONTROL_PACE:
+            *va_arg(args, bool *) = true;
+            return VLC_SUCCESS;
+
+        case DEMUX_SET_PAUSE_STATE:
+            return VLC_SUCCESS;
+
+        case DEMUX_GET_PTS_DELAY:
+            *va_arg(args, vlc_tick_t *) = VLC_TICK_FROM_MS(var_InheritInteger(demux, "file-caching"));
+            return VLC_SUCCESS;
+
+        case DEMUX_GET_META: {
+            vlc_meta_t *meta = va_arg(args, vlc_meta_t *);
+
+            SetMeta(demux, meta, vlc_meta_Title,       "title");
+            SetMeta(demux, meta, vlc_meta_Artist,      "artist");
+            SetMeta(demux, meta, vlc_meta_Album,       "game");
+            SetMeta(demux, meta, vlc_meta_Date,        "year");
+            SetMeta(demux, meta, vlc_meta_Genre,       "genre");
+            SetMeta(demux, meta, vlc_meta_Copyright,   "copyright");
+            SetMeta(demux, meta, vlc_meta_Description, "comment");
+            SetMeta(demux, meta, vlc_meta_TrackNumber, "track");
+
+            return VLC_SUCCESS;
+        }
+        default:
+            return VLC_EGENERIC;
+    }
+}
+
+static void Close(vlc_object_t *obj)
+{
+    demux_t *demux = (demux_t *)obj;
+    demux_sys_t *sys = demux->p_sys;
+
+    if (sys != NULL) {
+        if (sys->handle != NULL) {
+            openpsf_close(sys->handle);
+            openpsf_destroy(sys->handle);
+        }
+
+        if (sys->es != NULL) {
+            es_out_Del(demux->out, sys->es);
+        }
+        free(sys);
+    }
+}

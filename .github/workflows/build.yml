@@ -7,36 +7,31 @@ on:
     branches: [ master ]
   create: null
 
+# Read-only token by default: only the release job can write to the repository
+permissions:
+  contents: read
+
 jobs:
-  main_build:
-    name: Windows x86
+  windows_lib:
+    name: Library - Windows x86 (MSVC)
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
 
     env:
       CMAKE_GENERATOR: Ninja
       CMAKE_BUILD_TYPE: Release
 
     steps:
-    - uses: actions/checkout@main
+    - uses: actions/checkout@v7
       with:
         submodules: recursive
         fetch-depth: 0
 
     - name: Env Script (Windows)
-      uses: ilammy/msvc-dev-cmd@v1
+      uses: ilammy/msvc-dev-cmd@v1.13.0
       with:
         arch: x86
 
-    - name: Configure env
-      shell: bash
-      run: |
-        echo "$IQTA_TOOLS/Ninja" >> $GITHUB_PATH
-        echo "$IQTA_TOOLS/CMake_64/bin" >> $GITHUB_PATH
-
     - name: Build
-      id: main_build
       run: |
         cmake -Bbuild --preset=release-config
         cmake --build build -j3
@@ -47,17 +42,185 @@ jobs:
       working-directory: ./install
       run: |
         OPENPSF_VERSION=$(grep '^CMAKE_PROJECT_VERSION:STATIC=' ../build/CMakeCache.txt | cut -d= -f2)
-        7z a ../openpsf-${OPENPSF_VERSION}-Release_x86.zip .
+        7z a "../openpsf-${OPENPSF_VERSION}-Release_x86.zip" .
 
     - name: Upload
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       with:
         name: artifact-openpsf-release-x86
         path: ${{ github.workspace }}/openpsf-*.zip
 
+  linux_lib:
+    name: Library - Linux x86_64 (GCC)
+    runs-on: ubuntu-24.04
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: recursive
+
+    - name: Install build tools
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends ninja-build
+
+    - name: Build
+      run: |
+        cmake --preset=release-config-64-gnu
+        cmake --build build/release-config-64-gnu -j4
+        cmake --install build/release-config-64-gnu --prefix install
+
+    - name: Create archive
+      run: |
+        OPENPSF_VERSION=$(grep '^CMAKE_PROJECT_VERSION:STATIC=' build/release-config-64-gnu/CMakeCache.txt | cut -d= -f2)
+        tar -C install -czf "openpsf-${OPENPSF_VERSION}-Release_linux-x86_64.tar.gz" .
+
+    - name: Upload
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: artifact-openpsf-release-linux-x86_64
+        path: openpsf-*.tar.gz
+
+  vlc_plugin_linux:
+    name: VLC plugin - Linux x86_64
+    runs-on: ubuntu-24.04
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: recursive
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          ninja-build pkg-config zlib1g-dev libvlccore-dev vlc-bin vlc-plugin-base
+
+    - name: Build openpsf
+      run: |
+        cmake -S . -B build-lib -G Ninja -DCMAKE_BUILD_TYPE=Release
+        cmake --build build-lib -j4
+        cmake --install build-lib --prefix "$PWD/openpsf-prefix"
+
+    - name: Build the plugin
+      run: |
+        cmake -S plugins/vlc -B build-plugin -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_PREFIX_PATH="$PWD/openpsf-prefix"
+        cmake --build build-plugin
+
+    - name: Check that VLC loads the plugin
+      run: |
+        LD_BIND_NOW=1 VLC_PLUGIN_PATH="$PWD/build-plugin" vlc -I dummy --list 2>/dev/null | tee modules.txt | grep -w openpsf
+
+    - name: Create archive
+      run: |
+        OPENPSF_VERSION=$(grep '^CMAKE_PROJECT_VERSION:STATIC=' build-lib/CMakeCache.txt | cut -d= -f2)
+        tar -C build-plugin -czf "vlc-openpsf-plugin-${OPENPSF_VERSION}-linux-x86_64.tar.gz" libopenpsf_plugin.so
+
+    - name: Upload
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: artifact-vlc-openpsf-plugin-linux-x86_64
+        path: vlc-openpsf-plugin-*.tar.gz
+
+  vlc_plugin_windows:
+    name: VLC plugin - Windows x64 (MinGW)
+    runs-on: windows-latest
+
+    env:
+      VLC_VERSION: 3.0.24
+
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: recursive
+
+    - name: Set up MSYS2
+      uses: msys2/setup-msys2@v2.34.0
+      with:
+        msystem: MINGW64
+        update: true
+        install: >-
+          mingw-w64-x86_64-gcc
+          mingw-w64-x86_64-cmake
+          mingw-w64-x86_64-ninja
+          p7zip
+
+    - name: Download the VLC SDK
+      run: |
+        curl -fsSL -o vlc.7z "https://download.videolan.org/pub/videolan/vlc/${VLC_VERSION}/win64/vlc-${VLC_VERSION}-win64.7z"
+        7z x -y -bso0 vlc.7z
+        VLC_DIR="$PWD/vlc-${VLC_VERSION}"
+        if [ ! -f "$VLC_DIR/sdk/include/vlc/plugins/vlc_common.h" ]; then
+          echo "::error::No plugin SDK in the VLC ${VLC_VERSION} archive"
+          exit 1
+        fi
+        echo "VLC_DIR=$(cygpath -m "$VLC_DIR")" >> "$GITHUB_ENV"
+
+    - name: Build openpsf
+      run: |
+        cmake -S . -B build-lib -G Ninja -DCMAKE_BUILD_TYPE=Release -DPSFLIB_EXTERNAL_ZLIB=OFF
+        cmake --build build-lib -j4
+        cmake --install build-lib --prefix "$(cygpath -m "$PWD/openpsf-prefix")"
+
+    - name: Build the plugin
+      run: |
+        cmake -S plugins/vlc -B build-plugin -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_PREFIX_PATH="$(cygpath -m "$PWD/openpsf-prefix")" \
+          -DVLC_SDK_DIR="$VLC_DIR/sdk"
+        cmake --build build-plugin
+
+    - name: Check the plugin dependencies
+      run: |
+        plugin=build-plugin/libopenpsf_plugin.dll
+        objdump -p "$plugin" | grep "DLL Name"
+        # Self-contained: no MinGW runtime nor zlib DLL to ship
+        if objdump -p "$plugin" | grep -iE "DLL Name: (libstdc|libgcc|libwinpthread|zlib|libz)"; then
+          echo "::error::The plugin depends on a DLL that VLC does not provide"
+          exit 1
+        fi
+        # Same C runtime as libvlccore
+        crt() { objdump -p "$1" | grep -ioE "DLL Name: (msvcrt|ucrtbase|api-ms-win-crt)" | head -1 | tr '[:upper:]' '[:lower:]'; }
+        echo "libvlccore: $(crt "$VLC_DIR/libvlccore.dll") / plugin: $(crt "$plugin")"
+        if [ "$(crt "$VLC_DIR/libvlccore.dll")" != "$(crt "$plugin")" ]; then
+          echo "::error::The plugin and libvlccore use different C runtimes"
+          exit 1
+        fi
+
+    - name: Create zip
+      run: |
+        OPENPSF_VERSION=$(grep '^CMAKE_PROJECT_VERSION:STATIC=' build-lib/CMakeCache.txt | cut -d= -f2)
+        cd build-plugin || exit 1
+        7z a -bso0 "../vlc-openpsf-plugin-${OPENPSF_VERSION}-win64.zip" libopenpsf_plugin.dll
+
+    - name: Upload
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: artifact-vlc-openpsf-plugin-win64
+        path: vlc-openpsf-plugin-*.zip
+
+  release:
+    name: Publish the release
+    if: github.event_name == 'create' && github.event.ref_type == 'tag'
+    needs: [ windows_lib, linux_lib, vlc_plugin_linux, vlc_plugin_windows ]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+    - name: Download the artifacts
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: artifact-*
+        path: dist
+        merge-multiple: true
+
     - name: Deploy Package
-      if: github.event.ref_type == 'tag'
-      uses: crowbarmaster/GH-Automatic-Releases@latest
+      uses: crowbarmaster/GH-Automatic-Releases@d01f8167e06547c06e2a94267e378e7ca513e3ec # v1.6.0
       with:
         repo_token: "${{ secrets.GITHUB_TOKEN }}"
         automatic_release_tag: ${{ github.event.ref }}
@@ -65,4 +228,4 @@ jobs:
         generate_notes: true
         title: ${{ github.event.ref }}
         files: |
-          openpsf-*.zip
+          dist/*

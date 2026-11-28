@@ -1,24 +1,36 @@
 cmake_minimum_required(VERSION 3.25)
 
-option(USE_STATIC_MSVC_RUNTIME "Use static MSVC runtime (/MT)" ON)
+option(USE_STATIC_MSVC_RUNTIME "Use static MSVC runtime (/MT)" OFF)
 
 if(USE_STATIC_MSVC_RUNTIME AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
-project(openpsf LANGUAGES C CXX VERSION 1.3.0)
+project(openpsf LANGUAGES C CXX VERSION 2.0.0)
 
 option(BUILD_SHARED_LIBS "Is Dynamic" OFF)
 
 set(PSFLIB_SHARED_OBJECT ON CACHE BOOL "" FORCE)
 set(HE_SHARED_OBJECT ON CACHE BOOL "" FORCE)
 
-# Pass -fPIC when openpsf is a shared library (Linux, macOS).
-if(BUILD_SHARED_LIBS)
+if(NOT DEFINED CMAKE_POSITION_INDEPENDENT_CODE)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
+if(NOT DEFINED CMAKE_C_VISIBILITY_PRESET)
+    set(CMAKE_C_VISIBILITY_PRESET hidden)
+endif()
+if(NOT DEFINED CMAKE_CXX_VISIBILITY_PRESET)
+    set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+endif()
+if(NOT DEFINED CMAKE_VISIBILITY_INLINES_HIDDEN)
+    set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+endif()
+
 add_subdirectory("psflib")
+if(NOT PSFLIB_ZLIB_TARGET)
+    message(FATAL_ERROR "psflib does not define PSFLIB_ZLIB_TARGET: update the psflib submodule")
+endif()
 add_subdirectory("highly_experimental")
 
 add_library(openpsf)
@@ -29,28 +41,48 @@ target_sources(openpsf
         src/circular_buffer.cpp
         src/openpsf_c.cpp
         src/openpsf.cpp
-        src/PSXFilter.cpp
         $<TARGET_OBJECTS:psflib>
         $<TARGET_OBJECTS:highly_experimental>
 )
 
-target_include_directories(openpsf
+target_sources(openpsf
     PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<BUILD_INTERFACE:$<TARGET_PROPERTY:psflib,INTERFACE_INCLUDE_DIRECTORIES>>
-        $<BUILD_INTERFACE:$<TARGET_PROPERTY:highly_experimental,INTERFACE_INCLUDE_DIRECTORIES>>
-        $<INSTALL_INTERFACE:include>
+        FILE_SET HEADERS
+        BASE_DIRS include
+        FILES
+            include/openpsf/openpsf.h
+            include/openpsf/openpsf_c.h
 )
 
-target_link_libraries(openpsf INTERFACE $<INSTALL_INTERFACE:ZLIB::ZLIB>)
-
-target_compile_definitions(openpsf
+target_include_directories(openpsf
     PRIVATE
-        OPENPSF_EXPORTS
+        src
+        $<TARGET_PROPERTY:psflib,INTERFACE_INCLUDE_DIRECTORIES>
+        $<TARGET_PROPERTY:highly_experimental,INTERFACE_INCLUDE_DIRECTORIES>
 )
 
-# WIN32 must match the definition used to build highly_experimental
-# (it selects the calling convention in emuconfig.h).
+if(TARGET psflib_zlib)
+    target_sources(openpsf PRIVATE $<TARGET_OBJECTS:psflib_zlib>)
+    set(OPENPSF_NEEDS_ZLIB OFF)
+else()
+    target_link_libraries(openpsf PRIVATE $<BUILD_INTERFACE:${PSFLIB_ZLIB_TARGET}>)
+    if(BUILD_SHARED_LIBS)
+        set(OPENPSF_NEEDS_ZLIB OFF)
+    else()
+        set(OPENPSF_NEEDS_ZLIB ON)
+        target_link_libraries(openpsf INTERFACE $<INSTALL_INTERFACE:ZLIB::ZLIB>)
+    endif()
+endif()
+
+if(BUILD_SHARED_LIBS)
+    target_compile_definitions(openpsf
+        PRIVATE
+            OPENPSF_EXPORTS
+        INTERFACE
+            OPENPSF_IMPORTS
+    )
+endif()
+
 if(WIN32)
     target_compile_definitions(openpsf
         PRIVATE
@@ -79,10 +111,7 @@ install(TARGETS openpsf
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-)
-
-install(DIRECTORY include/
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    FILE_SET HEADERS DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 
 install(EXPORT openpsfTargets

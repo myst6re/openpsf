@@ -2,12 +2,18 @@
 //    Original author: kode54                                               //
 /****************************************************************************/
 #include "openpsf/openpsf.h"
+#include "circular_buffer.h"
 
 #include <psflib/psflib.h>
-#include <stdint.h>
+#include <cctype>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
+#include <map>
+#include <string>
+#include <vector>
 
 #ifdef _MSC_VER
 #define strcasecmp _stricmp
@@ -16,7 +22,18 @@
 #include <strings.h>
 #endif
 
-constexpr auto BORK_TIME = 0xC0CAC01A;
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <share.h>
+#endif
+
+constexpr unsigned long BORK_TIME = 0xC0CAC01AUL;
 constexpr auto PSF_CHANNEL_COUNT = 2;
 constexpr auto PSF_MAX_SAMPLE_COUNT = 1024;
 
@@ -24,9 +41,21 @@ constexpr auto PSF_MAX_SAMPLE_COUNT = 1024;
 #include <highly_experimental/iop.h>
 #include <highly_experimental/r3000.h>
 #include <highly_experimental/spu.h>
+#include <highly_experimental/spucore.h>
 #include <highly_experimental/bios.h>
 
 #include <psflib/psf2fs.h>
+
+constexpr auto HEBIOS_SIZE = 524288;
+
+struct psf_info_meta_state
+{
+	int tag_song_ms;
+	int tag_fade_ms;
+	int refresh;
+	bool looping;
+	std::map<std::string, std::string> tags;
+};
 
 struct exec_header_t {
 	uint32_t pc0;
@@ -60,71 +89,60 @@ struct psf_load_state {
 
 static unsigned long parse_time_crap(const char *input) noexcept
 {
-	unsigned long value = 0;
-	unsigned long multiplier = 1000;
+	uint64_t fields[3] = { 0, 0, 0 }; // seconds only, or m:s, or h:m:s
+	int field_count = 1;
 	const char* ptr = input;
-	unsigned long colon_count = 0;
 
-	while (*ptr && ((*ptr >= '0' && *ptr <= '9') || *ptr == ':')) {
-		colon_count += *ptr == ':';
-		++ptr;
-	}
-	if (colon_count > 2) {
-		return BORK_TIME;
-	}
-	if (*ptr && *ptr != '.' && *ptr != ',') {
-		return BORK_TIME;
-	}
-	if (*ptr) {
-		++ptr;
-	}
-	while (*ptr && *ptr >= '0' && *ptr <= '9') {
-		++ptr;
-	}
-	if (*ptr) {
-		return BORK_TIME;
-	}
-
-	ptr = strrchr(input, ':');
-	if (!ptr) {
-		ptr = input;
-	}
-
-	for (;;) {
-		char* end;
-		if (ptr != input) {
-			++ptr;
-		}
-		if (multiplier == 1000) {
-			const double temp = strtof(ptr, &end);
-			if (temp >= 60.0) {
+	for (; (*ptr >= '0' && *ptr <= '9') || *ptr == ':'; ++ptr) {
+		if (*ptr == ':') {
+			if (field_count == 3) {
 				return BORK_TIME;
 			}
-			value = static_cast<long>(temp * 1000.0);
+			++field_count;
 		}
 		else {
-			const unsigned long temp = strtoul(ptr, &end, 10);
-			if (temp >= 60 && multiplier < 3600000) {
+			uint64_t& field = fields[field_count - 1];
+			field = field * 10 + static_cast<uint64_t>(*ptr - '0');
+			if (field > 0x7FFFFFFF) {
 				return BORK_TIME;
 			}
-			value += temp * multiplier;
 		}
-		if (ptr == input) {
-			break;
-		}
-		ptr -= 2;
-		while (ptr > input && *ptr != ':') {
-			--ptr;
-		}
-		multiplier *= 60;
 	}
 
-	return value;
+	uint64_t fraction_ms = 0;
+	if (*ptr == '.' || *ptr == ',') {
+		uint64_t scale = 100;
+		for (++ptr; *ptr >= '0' && *ptr <= '9'; ++ptr) {
+			fraction_ms += static_cast<uint64_t>(*ptr - '0') * scale; // digits after the 3rd are dropped
+			scale /= 10;
+		}
+	}
+	if (*ptr) {
+		return BORK_TIME;
+	}
+
+	const uint64_t seconds = fields[field_count - 1];
+	const uint64_t minutes = field_count >= 2 ? fields[field_count - 2] : 0;
+	const uint64_t hours = field_count == 3 ? fields[0] : 0;
+	if (seconds >= 60 || minutes >= 60) {
+		return BORK_TIME;
+	}
+
+	const uint64_t value = ((hours * 60 + minutes) * 60 + seconds) * 1000 + fraction_ms;
+	return value > 0x7FFFFFFF ? BORK_TIME : static_cast<unsigned long>(value);
+}
+
+static std::string lowercase(const char* str)
+{
+	std::string result(str);
+	std::transform(result.begin(), result.end(), result.begin(),
+		[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	return result;
 }
 
 static int psf_info_meta(void* context, const char* name, const char* value) noexcept
 {
-	if (name == nullptr) {
+	if (name == nullptr || value == nullptr) {
 		return -1;
 	}
 
@@ -132,22 +150,23 @@ static int psf_info_meta(void* context, const char* name, const char* value) noe
 
 	if (strcasecmp(name, "length") == 0)
 	{
-		const int temp = parse_time_crap(value);
-		if (temp != BORK_TIME)
+		const unsigned long temp = parse_time_crap(value);
+		if (temp != BORK_TIME && temp <= static_cast<unsigned long>(INT_MAX))
 		{
-			state->tag_song_ms = temp;
+			state->tag_song_ms = static_cast<int>(temp);
 		}
 	}
 	else if (strcasecmp(name, "fade") == 0)
 	{
-		const int temp = parse_time_crap(value);
-		if (temp != BORK_TIME)
+		const unsigned long temp = parse_time_crap(value);
+		if (temp != BORK_TIME && temp <= static_cast<unsigned long>(INT_MAX))
 		{
-			state->tag_fade_ms = temp;
+			state->tag_fade_ms = static_cast<int>(temp);
 		}
 	}
-	else if (strcasecmp(name, "_lib") == 0)
+	else if (strncasecmp(name, "_lib", 4) == 0)
 	{
+		// _lib, _lib2, _lib3...: resolved by psflib itself
 	}
 	else if (strcasecmp(name, "_refresh") == 0)
 	{
@@ -161,6 +180,18 @@ static int psf_info_meta(void* context, const char* name, const char* value) noe
 	{
 		return -1;
 	}
+	else if (*name != '\0')
+	{
+		// Called from psflib (C code): no exception may propagate
+		try
+		{
+			state->tags[lowercase(name)] = std::string(value);
+		}
+		catch (...)
+		{
+			return -1;
+		}
+	}
 
 	return 0;
 }
@@ -171,14 +202,14 @@ constexpr auto byte_order_is_big_endian = true;
 constexpr auto byte_order_is_big_endian = false; // MSVC only targets little-endian CPUs
 #endif
 
-uint32_t byteswap_if_be_t(uint32_t p_param) noexcept {
+static uint32_t byteswap_if_be_t(uint32_t p_param) noexcept {
 	if (!byte_order_is_big_endian) {
 		return p_param;
 	}
 	return (p_param >> 24) | ((p_param >> 8) & 0xFF00u) | ((p_param << 8) & 0xFF0000u) | (p_param << 24);
 }
 
-int psf1_load_callback(psf_load_state* state, const uint8_t* exe, size_t exe_size,
+static int psf1_load_callback(psf_load_state* state, const uint8_t* exe, size_t exe_size,
 	const uint8_t* reserved, size_t reserved_size) noexcept
 {
 	if (exe_size < 0x800) {
@@ -216,7 +247,7 @@ int psf1_load_callback(psf_load_state* state, const uint8_t* exe, size_t exe_siz
 	return 0;
 }
 
-int psf_load_cb(void* context, const uint8_t* exe, size_t exe_size,
+static int psf_load_cb(void* context, const uint8_t* exe, size_t exe_size,
 	const uint8_t* reserved, size_t reserved_size) noexcept
 {
 	psf_load_state* state = static_cast<psf_load_state*>(context);
@@ -232,14 +263,29 @@ static int EMU_CALL virtual_readfile(void *context, const char *path, int offset
 	return psf2fs_virtual_readfile(context, path, offset, buffer, length);
 }
 
+// Paths are UTF-8. On Windows, a path that is not valid UTF-8 is opened
+// in the ANSI code page, for compatibility with older callers.
 static FILE* open_binary_file(const char* path) noexcept
 {
-#ifdef _MSC_VER
-	FILE* handle = nullptr;
-	if (fopen_s(&handle, path, "rb") != 0) {
+	if (path == nullptr) {
 		return nullptr;
 	}
-	return handle;
+#ifdef _WIN32
+	// _SH_DENYNO allows the file to be opened several times
+	const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, nullptr, 0);
+	if (size > 0) {
+		std::vector<wchar_t> wide;
+		try {
+			wide.resize(static_cast<size_t>(size));
+		}
+		catch (...) {
+			return nullptr;
+		}
+		if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide.data(), size) == size) {
+			return _wfsopen(wide.data(), L"rb", _SH_DENYNO);
+		}
+	}
+	return _fsopen(path, "rb", _SH_DENYNO);
 #else
 	return fopen(path, "rb");
 #endif
@@ -247,6 +293,7 @@ static FILE* open_binary_file(const char* path) noexcept
 
 static void * psf_file_fopen(void * context, const char* uri) noexcept
 {
+	(void)context;
 	return open_binary_file(uri);
 }
 
@@ -270,47 +317,134 @@ static long psf_file_ftell(void* handle) noexcept
 	return ftell(static_cast<FILE*>(handle));
 }
 
-static void print_message(void* context, const char* message)
+static void print_message(void* context, const char* message) noexcept
 {
-	if (context == nullptr) {
+	if (context == nullptr || message == nullptr) {
 		return;
 	}
 
-	std::string* string = static_cast<std::string*>(context);
-	string->append(message);
+	// Called from psflib (C code): no exception may propagate. The status
+	// is informative only, so a message that cannot be stored is dropped.
+	try {
+		static_cast<std::string*>(context)->append(message);
+	}
+	catch (...) {
+	}
 }
 
-bool Psf::psx_core_was_initialized = false;
-uint8_t Psf::bios[HEBIOS_SIZE] = {};
+// Process-wide emulator core state, shared by all Psf instances
+static bool psx_core_was_initialized = false;
+static uint8_t bios[HEBIOS_SIZE] = {};
+
+static bool bios_env_is_valid(const char* name) noexcept
+{
+	char value[100] = {};
+	if (bios_getenv(name, value, sizeof(value)) != 0) {
+		return false;
+	}
+	for (const char* c = value; *c != '\0'; ++c) {
+		if (!std::isxdigit(static_cast<unsigned char>(*c))) {
+			return false;
+		}
+	}
+	return true;
+}
 
 bool Psf::initialize_psx_core(const char* bios_path) noexcept
 {
+	if (bios_path == nullptr) {
+		return false;
+	}
+
+	std::vector<uint8_t> temp_bios;
+	try {
+		temp_bios.resize(HEBIOS_SIZE);
+	}
+	catch (...) {
+		return false;
+	}
+
 	FILE* handle = open_binary_file(bios_path);
 	if (handle == nullptr) {
 		return false;
 	}
 
-	const size_t bytes_read = fread(&bios[0], sizeof(uint8_t), HEBIOS_SIZE, handle);
+	const size_t bytes_read = fread(temp_bios.data(), sizeof(uint8_t), HEBIOS_SIZE, handle);
 	fclose(handle);
 
 	if (bytes_read != sizeof(uint8_t) * HEBIOS_SIZE) {
 		return false;
 	}
 
-	bios_set_image(&bios[0], HEBIOS_SIZE);
-	
-	if (psx_init() != 0) {
+	bios_set_image(temp_bios.data(), HEBIOS_SIZE);
+
+	if (!bios_env_is_valid("ps1preboot") || !bios_env_is_valid("ps2preboot")) {
+		if (psx_core_was_initialized) {
+			bios_set_image(&bios[0], HEBIOS_SIZE);
+		}
+		else {
+			bios_set_image(nullptr, 0);
+		}
 		return false;
 	}
 
-	psx_core_was_initialized = true;
+	memcpy(&bios[0], temp_bios.data(), HEBIOS_SIZE);
+	bios_set_image(&bios[0], HEBIOS_SIZE);
 
-	return true;
+	psx_core_was_initialized = psx_init() == 0;
+
+	return psx_core_was_initialized;
 }
 
-Psf::Psf(PsfFlags flags, int end_silence_seconds) :
+struct Psf::Impl
+{
+	uint8_t compat;
+	bool reverb;
+	const bool suppress_opening_silence;
+	const int end_silence_seconds;
+	bool no_loop, eof;
+	bool opening_silence_suppressed;
+	size_t psx_state_size;
+	char* psx_state, *psx_initial_state;
+	int16_t* sample_buffer;
+	CircularBuffer silence_test_buffer;
+	void* psf2fs;
+	int err;
+	uint8_t psf_version;
+	unsigned int data_written;
+	unsigned int song_len, fade_len;
+	uint16_t samplerate;
+	const char* last_error;
+	std::string last_status;
+	psf_info_meta_state info_state;
+	bool is_open;
+	psf_file_callbacks psf_file_system;
+
+	Impl(PsfFlags flags, int end_silence_seconds);
+	~Impl();
+	Impl(const Impl&) = delete;
+	Impl& operator=(const Impl&) = delete;
+
+	void close() noexcept;
+	bool open(const char* p_path, bool infinite, int default_length, int default_fade);
+	const char* get_tag(const char* tag_name) const;
+	int decode(int16_t* data, int sample_count);
+	bool rewind() noexcept;
+	int get_sample_count() const noexcept;
+	int get_sample_rate() const noexcept;
+	int get_channel_count() const noexcept;
+	int get_bits_per_sample() const noexcept;
+	const char* get_last_error() const noexcept;
+	const char* get_last_status() const noexcept;
+
+	uint8_t open_version(const char* path) noexcept;
+	unsigned int ms_to_samples(unsigned int ms) const noexcept;
+	bool render_discarded(unsigned int count, unsigned int& done, int16_t* scratch = nullptr) noexcept;
+	bool skip_frames(unsigned int count, unsigned int& done) noexcept;
+};
+
+Psf::Impl::Impl(PsfFlags flags, int end_silence_seconds) :
 	compat(flags & Debug ? IOP_COMPAT_HARSH : IOP_COMPAT_FRIENDLY), reverb(!(flags & NoReverb)),
-	simulate_frequency_response(!(flags & NoSimulateFrequencyResponse)),
 	suppress_opening_silence(flags & SuppressOpeningSilence),
 	end_silence_seconds(end_silence_seconds), no_loop(true),
 	eof(false), opening_silence_suppressed(false),
@@ -322,19 +456,10 @@ Psf::Psf(PsfFlags flags, int end_silence_seconds) :
 	info_state(psf_info_meta_state()),
 	is_open(false)
 {
-	psf_file_system = new psf_file_callbacks {
-		"\\/|:",
-		nullptr,
-		psf_file_fopen,
-		psf_file_fread,
-		psf_file_fseek,
-		psf_file_fclose,
-		psf_file_ftell
-	};
 	sample_buffer = new int16_t[PSF_MAX_SAMPLE_COUNT * PSF_CHANNEL_COUNT];
 }
 
-Psf::~Psf()
+Psf::Impl::~Impl()
 {
 	close();
 	if (psf2fs != nullptr) {
@@ -347,37 +472,50 @@ Psf::~Psf()
 		delete[] psx_initial_state;
 	}
 	delete[] sample_buffer;
-	delete psf_file_system;
 }
 
-void Psf::close() noexcept
+void Psf::Impl::close() noexcept
 {
 	is_open = false;
+	info_state.tags.clear();
+	song_len = 0;
+	fade_len = 0;
 }
 
-uint8_t Psf::open_version(const char* path) noexcept
+uint8_t Psf::Impl::open_version(const char* path) noexcept
 {
-	void* handle = psf_file_system->fopen(psf_file_system->context, path);
+	void* handle = psf_file_system.fopen(psf_file_system.context, path);
 	if (handle == nullptr) {
 		last_error = "Failed to open file";
 		return 0;
 	}
 
-	psf_file_system->fseek(handle, 3, SEEK_SET);
+	psf_file_system.fseek(handle, 3, SEEK_SET);
 	uint8_t version = 0;
-	psf_file_system->fread(&version, 1, 1, handle);
-	psf_file_system->fclose(handle);
+	psf_file_system.fread(&version, 1, 1, handle);
+	psf_file_system.fclose(handle);
 	return version;
 }
 
-bool Psf::open(const char* p_path, bool infinite, int default_length, int default_fade)
+bool Psf::Impl::open(const char* p_path, bool infinite, int default_length, int default_fade)
 {
+	last_error = "";
 	if (!psx_core_was_initialized) {
 		last_error = "Please initialize PSX Core first";
 		return false;
 	}
 
 	close();
+
+	psf_file_system = {
+		"\\/|:",
+		nullptr,
+		psf_file_fopen,
+		psf_file_fread,
+		psf_file_fseek,
+		psf_file_fclose,
+		psf_file_ftell
+	};
 
 	const uint8_t previous_version = psf_version;
 	psf_version = open_version(p_path);
@@ -437,7 +575,7 @@ bool Psf::open(const char* p_path, bool infinite, int default_length, int defaul
 		state.psf2fs = psf2fs;
 	}
 
-	const int ret = psf_load(p_path, psf_file_system, 0, psf_load_cb, &state, psf_info_meta, &info_state, 0, print_message, &last_status);
+	const int ret = psf_load(p_path, &psf_file_system, 0, psf_load_cb, &state, psf_info_meta, &info_state, 0, print_message, &last_status);
 
 	if (ret < 0) {
 		last_error = "Invalid PSF file";
@@ -487,10 +625,6 @@ bool Psf::open(const char* p_path, bool infinite, int default_length, int defaul
 		silence_test_buffer.resize(end_skip_max * 2);
 	}
 
-	/* if (simulate_frequency_response) {
-		filter.Redesign(samplerate);
-	} */
-
 	memcpy(psx_initial_state, psx_state, psx_state_size);
 
 	is_open = true;
@@ -498,38 +632,48 @@ bool Psf::open(const char* p_path, bool infinite, int default_length, int defaul
 	return true;
 }
 
-int Psf::get_sample_count() const noexcept
+const char *Psf::Impl::get_tag(const char* tag_name) const
+{
+	if (tag_name == nullptr) {
+		return "";
+	}
+	const auto it = info_state.tags.find(lowercase(tag_name));
+	return it != info_state.tags.end() ? it->second.c_str() : "";
+}
+
+int Psf::Impl::get_sample_count() const noexcept
 {
 	return song_len + fade_len;
 }
 
-int Psf::get_sample_rate() const noexcept
+int Psf::Impl::get_sample_rate() const noexcept
 {
 	return samplerate;
 }
 
-int Psf::get_channel_count() const noexcept
+int Psf::Impl::get_channel_count() const noexcept
 {
 	return PSF_CHANNEL_COUNT;
 }
 
-int Psf::get_bits_per_seconds() const noexcept
+int Psf::Impl::get_bits_per_sample() const noexcept
 {
 	return 16;
 }
 
-const char* Psf::get_last_error() const noexcept
+const char* Psf::Impl::get_last_error() const noexcept
 {
 	return last_error;
 }
 
-const char* Psf::get_last_status() const noexcept
+const char* Psf::Impl::get_last_status() const noexcept
 {
 	return last_status.c_str();
 }
 
-int Psf::decode(int16_t* data, int sample_count)
+int Psf::Impl::decode(int16_t* data, int sample_count)
 {
+	last_error = "";
 	if (!is_open || sample_count < 0) {
 		last_error = !is_open ? "Not opened" : "Negative sample_count";
 		return -1;
@@ -544,7 +688,7 @@ int Psf::decode(int16_t* data, int sample_count)
 		return 0;
 	}
 
-	if (sample_count > PSF_MAX_SAMPLE_COUNT) {
+	if (data != nullptr && sample_count > PSF_MAX_SAMPLE_COUNT) {
 		sample_count = PSF_MAX_SAMPLE_COUNT;
 	}
 
@@ -557,7 +701,7 @@ int Psf::decode(int16_t* data, int sample_count)
 		const unsigned start_skip_max = 30 * samplerate;
 
 		while (silence < start_skip_max) {
-			unsigned int samples_to_render = samples;
+			unsigned int samples_to_render = samples > PSF_MAX_SAMPLE_COUNT ? PSF_MAX_SAMPLE_COUNT : samples;
 			err = psx_execute(psx_state, 0x7FFFFFFF, safe_buffer, &samples_to_render, 0);
 			if (err <= -2) {
 				last_error = "PSX unrecoverable error (opening silence)";
@@ -575,11 +719,20 @@ int Psf::decode(int16_t* data, int sample_count)
 
 			if (i < samples_to_render) {
 				remainder = samples_to_render - i;
-				source_buffer = &safe_buffer[i * PSF_CHANNEL_COUNT];
+				// Move the first non-silent samples to the start of the buffer:
+				// everything below renders up to `samples` frames from
+				// source_buffer, which must therefore stay at safe_buffer
+				// (an offset would write past the end of the caller's buffer).
+				if (i > 0) {
+					memmove(safe_buffer, &safe_buffer[i * PSF_CHANNEL_COUNT],
+						remainder * PSF_CHANNEL_COUNT * sizeof(int16_t));
+				}
 				break;
 			}
 
-			if (err == -1) {
+			if (err == -1 || samples_to_render == 0) {
+				// Nothing more to render: avoid looping forever
+				eof = true;
 				break;
 			}
 
@@ -610,6 +763,9 @@ int Psf::decode(int16_t* data, int sample_count)
 
 		if (remaining_to_write < samples) {
 			samples = remaining_to_write;
+		}
+		if (remainder > samples) {
+			remainder = samples;
 		}
 	}
 
@@ -658,17 +814,27 @@ int Psf::decode(int16_t* data, int sample_count)
 		}
 		silence_test_buffer.read(source_buffer, written * PSF_CHANNEL_COUNT);
 	}
+	else if (data == nullptr) {
+		written = remainder;
+		if (written < samples) {
+			written += silence_test_buffer.skip((samples - written) * PSF_CHANNEL_COUNT) / PSF_CHANNEL_COUNT;
+		}
+		if (written < samples && !eof) {
+			unsigned int done = 0;
+			if (!skip_frames(samples - written, done)) {
+				return -1;
+			}
+			written += done;
+		}
+	}
 	else {
 		if (remainder > 0) {
 			written = remainder;
 		}
-		else if (data == nullptr && silence_test_buffer.data_available() > 0) {
-			written = silence_test_buffer.skip(samples * PSF_CHANNEL_COUNT) / PSF_CHANNEL_COUNT;
-		}
 		else {
 			written = samples;
 			source_buffer = data;
-			err = psx_execute(psx_state, 0x7FFFFFFF, data != nullptr ? data : nullptr, &written, 0);
+			err = psx_execute(psx_state, 0x7FFFFFFF, data, &written, 0);
 			if (err <= -2) {
 				last_error = "PSX unrecoverable error";
 				return -1;
@@ -692,12 +858,14 @@ int Psf::decode(int16_t* data, int sample_count)
 		for (n = d_start; n < data_written; ++n) {
 			if (n > song_len) {
 				if (n >= song_len + fade_len) {
-					*(int32_t*)samples_a = 0;
+					samples_a[0] = 0;
+					samples_a[1] = 0;
 				}
 				else {
-					const unsigned int cur = song_len + fade_len - n;
-					samples_a[0] = int16_t(int(samples_a[0] * cur) / fade_len);
-					samples_a[1] = int16_t(int(samples_a[1] * cur) / fade_len);
+					const int64_t cur = static_cast<int64_t>(song_len + fade_len - n);
+					const int64_t total_fade = static_cast<int64_t>(fade_len);
+					samples_a[0] = static_cast<int16_t>((static_cast<int64_t>(samples_a[0]) * cur) / total_fade);
+					samples_a[1] = static_cast<int16_t>((static_cast<int64_t>(samples_a[1]) * cur) / total_fade);
 				}
 			}
 			samples_a += 2;
@@ -705,25 +873,15 @@ int Psf::decode(int16_t* data, int sample_count)
 	}
 
 	if (source_buffer != data) {
-		memcpy(data, source_buffer, written * sizeof(int16_t) * PSF_CHANNEL_COUNT);
+		memmove(data, source_buffer, written * sizeof(int16_t) * PSF_CHANNEL_COUNT);
 	}
-
-	/* int16_t* input = sample_buffer;
-	float* output = data;
-	float p_scale = float(1.0f / double(0x8000));
-	for (size_t num = written * 2; num; num--) {
-		*(output++) = float(*(input++)) * p_scale;
-	}
-
-	if (simulate_frequency_response) {
-		filter.Process(data, written);
-	} */
 
 	return written;
 }
 
-bool Psf::rewind() noexcept
+bool Psf::Impl::rewind() noexcept
 {
+	last_error = "";
 	if (!is_open) {
 		last_error = "Not opened";
 		return false;
@@ -749,7 +907,122 @@ bool Psf::is_our_path(const char* p_full_path, const char* p_extension) noexcept
 		!strcasecmp(p_extension, "psf2") || !strcasecmp(p_extension, "minipsf2");
 }
 
-unsigned int Psf::ms_to_samples(unsigned int ms) const noexcept
+bool Psf::Impl::skip_frames(unsigned int count, unsigned int& done) noexcept
+{
+	const unsigned int warmup = 2 * samplerate;
+	const unsigned int fast_count = count > warmup ? count - warmup : 0;
+	unsigned int done_fast = 0, done_warm = 0;
+
+	done = 0;
+	if (fast_count > 0) {
+		void* spu = iop_get_spu_state(psx_get_iop_state(psx_state));
+		spu_enable_main(spu, 0);
+		spu_enable_reverb(spu, 0);
+		const bool ok = render_discarded(fast_count, done_fast);
+		spu_enable_main(spu, 1);
+		spu_enable_reverb(spu, reverb);
+		if (!ok) {
+			return false;
+		}
+	}
+	if (!eof && !render_discarded(count - done_fast, done_warm, sample_buffer)) {
+		return false;
+	}
+	done = done_fast + done_warm;
+	return true;
+}
+
+bool Psf::Impl::render_discarded(unsigned int count, unsigned int& done, int16_t* scratch) noexcept
+{
+	done = 0;
+	while (done < count) {
+		unsigned int step = count - done;
+		if (scratch != nullptr && step > PSF_MAX_SAMPLE_COUNT) {
+			step = PSF_MAX_SAMPLE_COUNT;
+		}
+		err = psx_execute(psx_state, 0x7FFFFFFF, scratch, &step, 0);
+		if (err <= -2) {
+			last_error = "PSX unrecoverable error";
+			return false;
+		}
+		done += step;
+		if (step == 0 || err == -1) {
+			eof = true;
+			break;
+		}
+	}
+	return true;
+}
+
+unsigned int Psf::Impl::ms_to_samples(unsigned int ms) const noexcept
 {
 	return static_cast<long long>(ms) * static_cast<long long>(samplerate) / 1000;
+}
+
+static const char* const moved_from_error = "Psf object was moved from";
+
+Psf::Psf(PsfFlags flags, int end_silence_seconds) :
+	impl(std::make_unique<Impl>(flags, end_silence_seconds))
+{
+}
+
+Psf::~Psf() = default;
+Psf::Psf(Psf&& other) noexcept = default;
+Psf& Psf::operator=(Psf&& other) noexcept = default;
+
+void Psf::close() noexcept
+{
+	if (impl) {
+		impl->close();
+	}
+}
+
+bool Psf::open(const char* p_path, bool infinite, int default_length, int default_fade)
+{
+	return impl ? impl->open(p_path, infinite, default_length, default_fade) : false;
+}
+
+const char* Psf::get_tag(const char* tag_name) const
+{
+	return impl ? impl->get_tag(tag_name) : "";
+}
+
+int Psf::decode(int16_t* data, int sample_count)
+{
+	return impl ? impl->decode(data, sample_count) : -1;
+}
+
+bool Psf::rewind() noexcept
+{
+	return impl ? impl->rewind() : false;
+}
+
+int Psf::get_sample_count() const noexcept
+{
+	return impl ? impl->get_sample_count() : 0;
+}
+
+int Psf::get_sample_rate() const noexcept
+{
+	return impl ? impl->get_sample_rate() : 0;
+}
+
+int Psf::get_channel_count() const noexcept
+{
+	return impl ? impl->get_channel_count() : 0;
+}
+
+int Psf::get_bits_per_sample() const noexcept
+{
+	return impl ? impl->get_bits_per_sample() : 0;
+}
+
+const char* Psf::get_last_error() const noexcept
+{
+	return impl ? impl->get_last_error() : moved_from_error;
+}
+
+const char* Psf::get_last_status() const noexcept
+{
+	return impl ? impl->get_last_status() : "";
 }
