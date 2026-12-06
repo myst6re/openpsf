@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <string>
 #include <vector>
@@ -140,6 +141,16 @@ static std::string lowercase(const char* str)
 	return result;
 }
 
+static int store_tag(psf_info_meta_state* state, const char* name, const char* value) noexcept
+{
+	try {
+		state->tags[lowercase(name)] = std::string(value);
+		return 0;
+	} catch (...) {
+		return -1;
+	}
+}
+
 static int psf_info_meta(void* context, const char* name, const char* value) noexcept
 {
 	if (name == nullptr || value == nullptr) {
@@ -148,6 +159,13 @@ static int psf_info_meta(void* context, const char* name, const char* value) noe
 
 	psf_info_meta_state* state = static_cast<psf_info_meta_state*>(context);
 
+	if (*name != '\0') {
+		try {
+			state->tags[lowercase(name)] = std::string(value);
+		} catch (...) {}
+	}
+
+	// length, fade and looping are used, and also kept as written
 	if (strcasecmp(name, "length") == 0)
 	{
 		const unsigned long temp = parse_time_crap(value);
@@ -179,18 +197,6 @@ static int psf_info_meta(void* context, const char* name, const char* value) noe
 	else if (*name == '_')
 	{
 		return -1;
-	}
-	else if (*name != '\0')
-	{
-		// Called from psflib (C code): no exception may propagate
-		try
-		{
-			state->tags[lowercase(name)] = std::string(value);
-		}
-		catch (...)
-		{
-			return -1;
-		}
 	}
 
 	return 0;
@@ -420,6 +426,7 @@ struct Psf::Impl
 	std::string last_status;
 	psf_info_meta_state info_state;
 	bool is_open;
+	bool metadata_only;
 	psf_file_callbacks psf_file_system;
 
 	Impl(PsfFlags flags, int end_silence_seconds);
@@ -429,7 +436,12 @@ struct Psf::Impl
 
 	void close() noexcept;
 	bool open(const char* p_path, bool infinite, int default_length, int default_fade);
+	bool open_metadata(const char* p_path, int default_length, int default_fade);
+	void set_file_system() noexcept;
 	const char* get_tag(const char* tag_name) const;
+	int get_tag_count() const noexcept;
+	const char* get_tag_name(int index) const noexcept;
+	const char* get_tag_value(int index) const noexcept;
 	int decode(int16_t* data, int sample_count);
 	bool rewind() noexcept;
 	int get_sample_count() const noexcept;
@@ -456,7 +468,7 @@ Psf::Impl::Impl(PsfFlags flags, int end_silence_seconds) :
 	song_len(0), fade_len(0),
 	samplerate(0), last_error(""),
 	info_state(psf_info_meta_state()),
-	is_open(false)
+	is_open(false), metadata_only(false)
 {
 	sample_buffer = new int16_t[PSF_MAX_SAMPLE_COUNT * PSF_CHANNEL_COUNT];
 }
@@ -479,9 +491,77 @@ Psf::Impl::~Impl()
 void Psf::Impl::close() noexcept
 {
 	is_open = false;
+	metadata_only = false;
 	info_state.tags.clear();
 	song_len = 0;
 	fade_len = 0;
+}
+
+void Psf::Impl::set_file_system() noexcept
+{
+	psf_file_system = {
+		"\\/|:",
+		nullptr,
+		psf_file_fopen,
+		psf_file_fread,
+		psf_file_fseek,
+		psf_file_fclose,
+		psf_file_ftell
+	};
+}
+
+bool Psf::Impl::open_metadata(const char* p_path, int default_length, int default_fade)
+{
+	last_error = "";
+
+	close();
+
+	set_file_system();
+
+	const uint8_t version = open_version(p_path);
+
+	if (version == 0) {
+		last_error = "Failed to open PSF file";
+		return false;
+	}
+
+	if (version > 2) {
+		last_error = "Not a PSF1 or PSF2 file";
+		return false;
+	}
+
+	// psx_state, when allocated, is for psf_version: open() reallocates it
+	// only when the version changes, so it must not change under it
+	if (psx_state != nullptr && version != psf_version) {
+		delete[] psx_state;
+		delete[] psx_initial_state;
+		psx_state = nullptr;
+		psx_initial_state = nullptr;
+	}
+	psf_version = version;
+	samplerate = psf_version == 2 ? 48000 : 44100;
+
+	last_status.clear();
+	info_state = psf_info_meta_state();
+
+	const int ret = psf_load(p_path, &psf_file_system, 0, nullptr, nullptr, psf_info_meta, &info_state, 0, print_message, &last_status);
+
+	if (ret < 0) {
+		last_error = "Invalid PSF file";
+		return false;
+	}
+
+	if (!info_state.tag_song_ms) {
+		info_state.tag_song_ms = default_length;
+		info_state.tag_fade_ms = default_fade;
+	}
+	song_len = ms_to_samples(info_state.tag_song_ms);
+	fade_len = ms_to_samples(info_state.tag_fade_ms);
+
+	metadata_only = true;
+	is_open = true;
+
+	return true;
 }
 
 uint8_t Psf::Impl::open_version(const char* path) noexcept
@@ -509,15 +589,7 @@ bool Psf::Impl::open(const char* p_path, bool infinite, int default_length, int 
 
 	close();
 
-	psf_file_system = {
-		"\\/|:",
-		nullptr,
-		psf_file_fopen,
-		psf_file_fread,
-		psf_file_fseek,
-		psf_file_fclose,
-		psf_file_ftell
-	};
+	set_file_system();
 
 	const uint8_t previous_version = psf_version;
 	psf_version = open_version(p_path);
@@ -645,6 +717,27 @@ const char *Psf::Impl::get_tag(const char* tag_name) const
 	return it != info_state.tags.end() ? it->second.c_str() : "";
 }
 
+int Psf::Impl::get_tag_count() const noexcept
+{
+	return static_cast<int>(info_state.tags.size());
+}
+
+const char* Psf::Impl::get_tag_name(int index) const noexcept
+{
+	if (index < 0 || index >= get_tag_count()) {
+		return "";
+	}
+	return std::next(info_state.tags.begin(), index)->first.c_str();
+}
+
+const char* Psf::Impl::get_tag_value(int index) const noexcept
+{
+	if (index < 0 || index >= get_tag_count()) {
+		return "";
+	}
+	return std::next(info_state.tags.begin(), index)->second.c_str();
+}
+
 int Psf::Impl::get_sample_count() const noexcept
 {
 	return song_len + fade_len;
@@ -680,6 +773,11 @@ int Psf::Impl::decode(int16_t* data, int sample_count)
 	last_error = "";
 	if (!is_open || sample_count < 0) {
 		last_error = !is_open ? "Not opened" : "Negative sample_count";
+		return -1;
+	}
+
+	if (metadata_only) {
+		last_error = "Opened for metadata only";
 		return -1;
 	}
 
@@ -903,6 +1001,10 @@ bool Psf::Impl::rewind() noexcept
 		last_error = "Not opened";
 		return false;
 	}
+	if (metadata_only) {
+		last_error = "Opened for metadata only";
+		return false;
+	}
 	// Reinitialize decode // FIXME: verify
 	memcpy(psx_state, psx_initial_state, psx_state_size);
 
@@ -1001,9 +1103,29 @@ bool Psf::open(const char* p_path, bool infinite, int default_length, int defaul
 	return impl ? impl->open(p_path, infinite, default_length, default_fade) : false;
 }
 
+bool Psf::open_metadata(const char* p_path, int default_length, int default_fade)
+{
+	return impl ? impl->open_metadata(p_path, default_length, default_fade) : false;
+}
+
 const char* Psf::get_tag(const char* tag_name) const
 {
 	return impl ? impl->get_tag(tag_name) : "";
+}
+
+int Psf::get_tag_count() const noexcept
+{
+	return impl ? impl->get_tag_count() : 0;
+}
+
+const char* Psf::get_tag_name(int index) const noexcept
+{
+	return impl ? impl->get_tag_name(index) : "";
+}
+
+const char* Psf::get_tag_value(int index) const noexcept
+{
+	return impl ? impl->get_tag_value(index) : "";
 }
 
 int Psf::decode(int16_t* data, int sample_count)

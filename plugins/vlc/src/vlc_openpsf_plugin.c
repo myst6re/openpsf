@@ -3,7 +3,7 @@
 #  define WIN32_LEAN_AND_MEAN
 # endif
 # include <winsock2.h>
-/* MinGW do not have any poll(), fix a warning with vlc_poll() */
+// MinGW do not have any poll(), fix a warning with vlc_poll()
 static inline int poll(struct pollfd *fds, unsigned nfds, int timeout)
 {
     return WSAPoll(fds, nfds, timeout);
@@ -17,6 +17,7 @@ static inline int poll(struct pollfd *fds, unsigned nfds, int timeout)
 #include <vlc_block.h>
 #include <vlc_url.h>
 #include <vlc_meta.h>
+#include <vlc_arrays.h>
 #include <vlc_charset.h>
 
 #include <openpsf/openpsf_c.h>
@@ -55,6 +56,21 @@ vlc_module_begin()
     add_loadfile("openpsf-hebios-path", NULL, "hebios.bin path",
                  "Path of the hebios.bin file. If not specified, will use ./hebios.bin relative to your PSF file", true)
 vlc_module_end()
+
+static const struct {
+    vlc_meta_type_t type;
+    const char *tag;
+} meta_tags[] = {
+    { vlc_meta_Title,       "title"     },
+    { vlc_meta_Artist,      "artist"    },
+    { vlc_meta_Album,       "game"      },
+    { vlc_meta_Date,        "year"      },
+    { vlc_meta_Genre,       "genre"     },
+    { vlc_meta_Copyright,   "copyright" },
+    { vlc_meta_Description, "comment"   },
+    { vlc_meta_TrackNumber, "track"     },
+    { vlc_meta_EncodedBy,   "psfby"     },
+};
 
 /*
  * The emulator core (BIOS image and static tables) is process-wide and is
@@ -127,8 +143,10 @@ static int Open(vlc_object_t *obj)
         return VLC_EGENERIC;
     }
 
+    const bool metadata_only = demux->b_preparsing;
+
     // VLC paths are UTF-8
-    if (!InitializeCore(demux, filepath)) {
+    if (!metadata_only && !InitializeCore(demux, filepath)) {
         msg_Err(demux, "Cannot find a valid hebios.bin next to %s", filepath);
         free(filepath);
         return VLC_EGENERIC;
@@ -140,7 +158,7 @@ static int Open(vlc_object_t *obj)
         return VLC_ENOMEM;
     }
 
-    if (!openpsf_open(psf, filepath)) {
+    if (!(metadata_only ? openpsf_open_metadata(psf, filepath) : openpsf_open(psf, filepath))) {
         msg_Err(demux, "Cannot open PSF file %s: %s", filepath, openpsf_get_last_error(psf));
         openpsf_destroy(psf);
         free(filepath);
@@ -285,6 +303,36 @@ static void SetMeta(demux_t *demux, vlc_meta_t *meta, vlc_meta_type_t type, cons
     }
 }
 
+static bool HasVlcField(const char *tag)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(meta_tags); i++) {
+        if (strcmp(tag, meta_tags[i].tag) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void SetExtraMeta(demux_t *demux, vlc_meta_t *meta)
+{
+    demux_sys_t *sys = demux->p_sys;
+    const int count = openpsf_get_tag_count(sys->handle);
+
+    for (int i = 0; i < count; i++) {
+        const char *tag = openpsf_get_tag_name(sys->handle, i);
+        if (tag == NULL || *tag == '\0' || HasVlcField(tag)) {
+            continue;
+        }
+        char *name = TagToUTF8(demux, sys->handle, tag);
+        char *value = TagToUTF8(demux, sys->handle, openpsf_get_tag_value(sys->handle, i));
+        if (name != NULL && value != NULL) {
+            vlc_meta_AddExtra(meta, name, value);
+        }
+        free(name);
+        free(value);
+    }
+}
+
 static int SeekToTime(demux_t *demux, vlc_tick_t target_time)
 {
     demux_sys_t *sys = demux->p_sys;
@@ -390,15 +438,10 @@ static int Control(demux_t *demux, int query, va_list args)
         case DEMUX_GET_META: {
             vlc_meta_t *meta = va_arg(args, vlc_meta_t *);
 
-            SetMeta(demux, meta, vlc_meta_Title,       "title");
-            SetMeta(demux, meta, vlc_meta_Artist,      "artist");
-            SetMeta(demux, meta, vlc_meta_Album,       "game");
-            SetMeta(demux, meta, vlc_meta_Date,        "year");
-            SetMeta(demux, meta, vlc_meta_Genre,       "genre");
-            SetMeta(demux, meta, vlc_meta_Copyright,   "copyright");
-            SetMeta(demux, meta, vlc_meta_Description, "comment");
-            SetMeta(demux, meta, vlc_meta_TrackNumber, "track");
-            SetMeta(demux, meta, vlc_meta_EncodedBy,   "psfby");
+            for (size_t i = 0; i < ARRAY_SIZE(meta_tags); i++) {
+                SetMeta(demux, meta, meta_tags[i].type, meta_tags[i].tag);
+            }
+            SetExtraMeta(demux, meta);
 
             return VLC_SUCCESS;
         }

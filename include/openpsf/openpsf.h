@@ -37,7 +37,12 @@ public:
 
 	OPENPSF_API void close() noexcept;
 	OPENPSF_API bool open(const char* p_path, bool infinite = false, int default_length = 170000, int default_fade = 10000);
+	// Metadata only
+	OPENPSF_API bool open_metadata(const char* p_path, int default_length = 170000, int default_fade = 10000);
 	OPENPSF_API const char *get_tag(const char* tag_name) const;
+	OPENPSF_API int get_tag_count() const noexcept;
+	OPENPSF_API const char* get_tag_name(int index) const noexcept;
+	OPENPSF_API const char* get_tag_value(int index) const noexcept;
 	OPENPSF_API int decode(int16_t* data, int sample_count);
 	OPENPSF_API bool rewind() noexcept;
 	OPENPSF_API int get_sample_count() const noexcept;

@@ -67,6 +67,14 @@ bool openpsf_open_ext(PSF* self, const char* p_path, bool infinite, int default_
 	return guarded(false, [&] { return instance(self)->open(p_path, infinite, default_length, default_fade); });
 }
 
+bool openpsf_open_metadata(PSF* self, const char* p_path)
+{
+	if (self == nullptr) {
+		return false;
+	}
+	return guarded(false, [&] { return instance(self)->open_metadata(p_path); });
+}
+
 void openpsf_close(PSF* self)
 {
 	if (self == nullptr) {
@@ -81,6 +89,21 @@ const char *openpsf_get_tag(PSF* self, const char *tag_name)
 		return nullptr;
 	}
 	return guarded<const char*>(nullptr, [&] { return instance(self)->get_tag(tag_name); });
+}
+
+int openpsf_get_tag_count(PSF* self)
+{
+	return self != nullptr ? instance(self)->get_tag_count() : 0;
+}
+
+const char *openpsf_get_tag_name(PSF* self, int index)
+{
+	return self != nullptr ? instance(self)->get_tag_name(index) : nullptr;
+}
+
+const char *openpsf_get_tag_value(PSF* self, int index)
+{
+	return self != nullptr ? instance(self)->get_tag_value(index) : nullptr;
 }
 
 int openpsf_decode(PSF* self, int16_t* data, int sample_count)

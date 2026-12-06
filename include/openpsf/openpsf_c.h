@@ -40,8 +40,14 @@ typedef struct PSF PSF;
 	OPENPSF_API bool openpsf_open(PSF* self, const char* p_path);
 	OPENPSF_API bool openpsf_open_ext(PSF* self, const char* p_path, bool infinite,
 		int default_length, int default_fade);
+	// Tags and duration only (see Psf::open_metadata): no BIOS needed
+	OPENPSF_API bool openpsf_open_metadata(PSF* self, const char* p_path);
 	OPENPSF_API void openpsf_close(PSF* self);
 	OPENPSF_API const char *openpsf_get_tag(PSF* self, const char *tag_name);
+	// All the tags (see Psf::get_tag_count): name and value of tag index
+	OPENPSF_API int openpsf_get_tag_count(PSF* self);
+	OPENPSF_API const char *openpsf_get_tag_name(PSF* self, int index);
+	OPENPSF_API const char *openpsf_get_tag_value(PSF* self, int index);
 	OPENPSF_API int openpsf_decode(PSF* self, int16_t* data, int sample_count);
 	OPENPSF_API bool openpsf_rewind(PSF* self);
 	OPENPSF_API int openpsf_get_sample_count(PSF* self);
