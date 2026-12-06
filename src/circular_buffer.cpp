@@ -8,7 +8,7 @@
 auto constexpr silence_threshold = 8;
 
 CircularBuffer::CircularBuffer(unsigned int p_size) :
-	buffer(p_size), readptr(0), writeptr(0), used(0), size(p_size)
+	buffer(p_size), readptr(0), writeptr(0), used(0), size(p_size), silent_tail(0)
 {
 }
 
@@ -27,6 +27,12 @@ bool CircularBuffer::write(const int16_t* src, unsigned int count)
 	if (count > free_space()) {
 		return false;
 	}
+
+	unsigned int tail = 0;
+	while (tail < count && src[count - 1 - tail] >= -silence_threshold && src[count - 1 - tail] <= silence_threshold) {
+		++tail;
+	}
+	silent_tail = tail == count ? silent_tail + count : tail;
 
 	while (count) {
 		unsigned delta = size - writeptr;
@@ -59,6 +65,9 @@ unsigned CircularBuffer::read(int16_t* dst, unsigned int count)
 		count -= delta;
 		used -= delta;
 	}
+	if (silent_tail > used) {
+		silent_tail = used;
+	}
 	return done;
 }
 
@@ -70,13 +79,16 @@ unsigned CircularBuffer::skip(unsigned int count) noexcept
 	if (count > 0) {
 		readptr = (readptr + count) % size;
 		used -= count;
+		if (silent_tail > used) {
+			silent_tail = used;
+		}
 	}
 	return count;
 }
 
 void CircularBuffer::reset() noexcept
 {
-	readptr = writeptr = used = 0;
+	readptr = writeptr = used = silent_tail = 0;
 }
 
 void CircularBuffer::resize(unsigned int p_size)
@@ -89,11 +101,5 @@ void CircularBuffer::resize(unsigned int p_size)
 // True when every buffered (not yet read) sample is within the silence threshold
 bool CircularBuffer::test_silence() const noexcept
 {
-	auto is_silent = [](int16_t sample) noexcept {
-		return sample >= -silence_threshold && sample <= silence_threshold;
-	};
-	const unsigned int first_part = used < size - readptr ? used : size - readptr;
-	const auto begin = buffer.begin() + readptr;
-	return std::all_of(begin, begin + first_part, is_silent)
-		&& std::all_of(buffer.begin(), buffer.begin() + (used - first_part), is_silent);
+	return silent_tail >= used;
 }

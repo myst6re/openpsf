@@ -398,6 +398,7 @@ static int Control(demux_t *demux, int query, va_list args)
             SetMeta(demux, meta, vlc_meta_Copyright,   "copyright");
             SetMeta(demux, meta, vlc_meta_Description, "comment");
             SetMeta(demux, meta, vlc_meta_TrackNumber, "track");
+            SetMeta(demux, meta, vlc_meta_EncodedBy,   "psfby");
 
             return VLC_SUCCESS;
         }

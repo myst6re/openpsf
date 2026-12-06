@@ -412,6 +412,8 @@ struct Psf::Impl
 	int err;
 	uint8_t psf_version;
 	unsigned int data_written;
+	unsigned int lookahead_frames;
+	bool sound_heard;
 	unsigned int song_len, fade_len;
 	uint16_t samplerate;
 	const char* last_error;
@@ -450,7 +452,7 @@ Psf::Impl::Impl(PsfFlags flags, int end_silence_seconds) :
 	eof(false), opening_silence_suppressed(false),
 	psx_state_size(0), psx_state(nullptr), psx_initial_state(nullptr),
 	silence_test_buffer(0), psf2fs(nullptr), err(0),
-	psf_version(0), data_written(0),
+	psf_version(0), data_written(0), lookahead_frames(0), sound_heard(false),
 	song_len(0), fade_len(0),
 	samplerate(0), last_error(""),
 	info_state(psf_info_meta_state()),
@@ -618,6 +620,8 @@ bool Psf::Impl::open(const char* p_path, bool infinite, int default_length, int 
 	eof = false;
 	err = 0;
 	data_written = 0;
+	lookahead_frames = 0;
+	sound_heard = false;
 	opening_silence_suppressed = false;
 
 	if (end_silence_seconds > 0) {
@@ -772,8 +776,14 @@ int Psf::Impl::decode(int16_t* data, int sample_count)
 	if (data != nullptr && end_silence_seconds > 0) {
 		if (!eof) {
 			unsigned int free_space = silence_test_buffer.free_space() / PSF_CHANNEL_COUNT;
+			const unsigned int wanted = lookahead_frames + samples;
 
 			while (free_space > 0) {
+				if (remainder == 0
+					&& silence_test_buffer.data_available() / PSF_CHANNEL_COUNT >= wanted
+					&& (!sound_heard || !silence_test_buffer.test_silence())) {
+					break;
+				}
 				unsigned int samples_to_render;
 				if (remainder > 0) {
 					samples_to_render = remainder;
@@ -796,14 +806,21 @@ int Psf::Impl::decode(int16_t* data, int sample_count)
 				}
 				silence_test_buffer.write(source_buffer, samples_to_render * PSF_CHANNEL_COUNT);
 				free_space -= samples_to_render;
+				if (!sound_heard && !silence_test_buffer.test_silence()) {
+					sound_heard = true;
+				}
 				if (err == -1) {
 					eof = true;
 					break;
 				}
 			}
+			if (lookahead_frames < static_cast<unsigned int>(end_silence_seconds) * samplerate) {
+				lookahead_frames += samples;
+			}
 		}
 
-		if (silence_test_buffer.test_silence()) {
+		if (silence_test_buffer.test_silence()
+			&& (eof || silence_test_buffer.free_space() == 0)) {
 			eof = true;
 			return 0;
 		}
@@ -892,6 +909,8 @@ bool Psf::Impl::rewind() noexcept
 	eof = false;
 	err = 0;
 	data_written = 0;
+	lookahead_frames = 0;
+	sound_heard = false;
 	opening_silence_suppressed = false;
 	silence_test_buffer.reset();
 
@@ -910,7 +929,7 @@ bool Psf::is_our_path(const char* p_full_path, const char* p_extension) noexcept
 bool Psf::Impl::skip_frames(unsigned int count, unsigned int& done) noexcept
 {
 	const unsigned int warmup = 2 * samplerate;
-	const unsigned int fast_count = count > warmup ? count - warmup : 0;
+	const unsigned int fast_count = (count > warmup ? count - warmup : 0) & ~1u;
 	unsigned int done_fast = 0, done_warm = 0;
 
 	done = 0;

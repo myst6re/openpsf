@@ -11,6 +11,7 @@ class CircularBuffer
 {
    std::vector<int16_t> buffer;
    unsigned int readptr, writeptr, used, size;
+   unsigned int silent_tail;
 public:
 	CircularBuffer(unsigned int p_size);
 	unsigned data_available() const noexcept;
