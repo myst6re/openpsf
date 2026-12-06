@@ -6,7 +6,7 @@ if(USE_STATIC_MSVC_RUNTIME AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
-project(openpsf LANGUAGES C CXX VERSION 2.0.0)
+project(openpsf LANGUAGES C CXX VERSION 2.1.1)
 
 option(BUILD_SHARED_LIBS "Is Dynamic" OFF)
 
