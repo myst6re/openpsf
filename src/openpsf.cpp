@@ -48,7 +48,7 @@ constexpr auto PSF_MAX_SAMPLE_COUNT = 1024;
 
 #include <zlib.h>
 #ifdef OPENPSF_EMBED_OPENBIOS
-// OpenBIOS (res/openbios), compressed with zlib: openbios_zlib[]
+// OpenBIOS compressed with zlib
 #include "openbios_data.inc"
 #endif
 
@@ -144,16 +144,6 @@ static std::string lowercase(const char* str)
 	std::transform(result.begin(), result.end(), result.begin(),
 		[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 	return result;
-}
-
-static int store_tag(psf_info_meta_state* state, const char* name, const char* value) noexcept
-{
-	try {
-		state->tags[lowercase(name)] = std::string(value);
-		return 0;
-	} catch (...) {
-		return -1;
-	}
 }
 
 static int psf_info_meta(void* context, const char* name, const char* value) noexcept

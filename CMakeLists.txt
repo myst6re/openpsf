@@ -6,7 +6,7 @@ if(USE_STATIC_MSVC_RUNTIME AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
-project(openpsf LANGUAGES C CXX VERSION 2.1.1)
+project(openpsf LANGUAGES C CXX VERSION 2.2.0)
 
 option(BUILD_SHARED_LIBS "Is Dynamic" OFF)
 option(OPENPSF_EMBED_OPENBIOS "Embed OpenBIOS, a free PS1 BIOS (PSF1 only), see ./openbios-he" ON)
@@ -86,7 +86,7 @@ if(OPENPSF_EMBED_OPENBIOS)
     string(REGEX REPLACE "(${_openbios_line})" "\\1\n" _openbios_hex "${_openbios_hex}")
     string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _openbios_hex "${_openbios_hex}")
     file(CONFIGURE OUTPUT "${_openbios_out}"
-        CONTENT "// Generated from ${_openbios_in}, do not edit\nstatic const unsigned char openbios_zlib[] = {\n${_openbios_hex}\n};\n"
+        CONTENT "// Generated from openbios-he/openbios-he.bin.zlib, do not edit\nstatic const unsigned char openbios_zlib[] = {\n${_openbios_hex}\n};\n"
         @ONLY
     )
     target_compile_definitions(openpsf PRIVATE OPENPSF_EMBED_OPENBIOS)
@@ -143,6 +143,11 @@ install(EXPORT openpsfTargets
     NAMESPACE openpsf::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/openpsf
 )
+
+install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
+if(OPENPSF_EMBED_OPENBIOS)
+    install(FILES openbios-he/LICENSE-OpenBIOS DESTINATION ${CMAKE_INSTALL_DOCDIR})
+endif()
 
 write_basic_package_version_file(
     "${CMAKE_CURRENT_BINARY_DIR}/openpsfConfigVersion.cmake"

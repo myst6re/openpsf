@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.2.0] - 2026-12-08
+
+### Added
+
+- New embed OpenBIOS (for PSF1 only), use `initialize_psx_core_embedded()`
+
+### Changed
+
+- Allowing PS1 BIOS to read PSF1 instead of full PS2 BIOS
+
+### VLC plugin
+
+- Adding VLC 4 compatibility
+
 ## [2.1.0] - 2026-12-06
 
 ### Added

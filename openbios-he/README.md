@@ -1,10 +1,9 @@
 # OpenBIOS for Highly Experimental (PSF1 only)
 
 ```sh
-git clone https://github.com/pcsx-redux/pcsx-redux.git
-cd pcsx-redux
-git submodule update --init
-cd src/mips
+git clone https://github.com/pcsx-redux/nugget.git
+cd nugget
+git checkout c14ec5c
 git apply openbios-he.patch
 cd openbios
 make HE_PREBOOT=true BOOT_MODE=fast OPENBIOS_SHELL=shell # mipsel-none-elf-gcc in the PATH
