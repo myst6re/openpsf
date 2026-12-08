@@ -9,6 +9,7 @@ endif()
 project(openpsf LANGUAGES C CXX VERSION 2.1.1)
 
 option(BUILD_SHARED_LIBS "Is Dynamic" OFF)
+option(OPENPSF_EMBED_OPENBIOS "Embed OpenBIOS, a free PS1 BIOS (PSF1 only), see ./openbios-he" ON)
 
 set(PSFLIB_SHARED_OBJECT ON CACHE BOOL "" FORCE)
 set(HE_SHARED_OBJECT ON CACHE BOOL "" FORCE)
@@ -72,6 +73,29 @@ else()
         set(OPENPSF_NEEDS_ZLIB ON)
         target_link_libraries(openpsf INTERFACE $<INSTALL_INTERFACE:ZLIB::ZLIB>)
     endif()
+endif()
+
+# Embedded PS1 Open BIOS
+if(OPENPSF_EMBED_OPENBIOS)
+    set(_openbios_in "${CMAKE_CURRENT_SOURCE_DIR}/openbios-he/openbios-he.bin.zlib")
+    set(_openbios_out "${CMAKE_CURRENT_BINARY_DIR}/generated/openbios_data.inc")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_openbios_in}")
+    file(READ "${_openbios_in}" _openbios_hex HEX)
+    # 32 bytes per line, then each byte as 0xNN,
+    string(REPEAT "[0-9a-f]" 64 _openbios_line)
+    string(REGEX REPLACE "(${_openbios_line})" "\\1\n" _openbios_hex "${_openbios_hex}")
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _openbios_hex "${_openbios_hex}")
+    file(CONFIGURE OUTPUT "${_openbios_out}"
+        CONTENT "// Generated from ${_openbios_in}, do not edit\nstatic const unsigned char openbios_zlib[] = {\n${_openbios_hex}\n};\n"
+        @ONLY
+    )
+    target_compile_definitions(openpsf PRIVATE OPENPSF_EMBED_OPENBIOS)
+    target_include_directories(openpsf PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+endif()
+
+if(TARGET psflib_zlib)
+    target_include_directories(openpsf SYSTEM PRIVATE $<TARGET_PROPERTY:psflib_zlib,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_compile_definitions(openpsf PRIVATE $<TARGET_PROPERTY:psflib_zlib,INTERFACE_COMPILE_DEFINITIONS>)
 endif()
 
 if(BUILD_SHARED_LIBS)

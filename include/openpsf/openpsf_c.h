@@ -33,6 +33,8 @@ typedef struct PSF PSF;
 
 	// Paths are UTF-8 (on Windows, a path that is not valid UTF-8 is read in the ANSI code page, for compatibility).
 	OPENPSF_API bool openpsf_initialize_psx_core(const char* bios_path);
+	OPENPSF_API bool openpsf_initialize_psx_core_from_memory(const void* bios_data, size_t bios_size);
+	OPENPSF_API bool openpsf_initialize_psx_core_embedded(void);
 	OPENPSF_API bool openpsf_is_our_path(const char* p_full_path, const char* p_extension);
 	OPENPSF_API PSF* openpsf_create();
 	OPENPSF_API PSF* openpsf_create_with_flags(int flags, int end_silence_seconds);

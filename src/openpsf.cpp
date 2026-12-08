@@ -42,10 +42,15 @@ constexpr auto PSF_MAX_SAMPLE_COUNT = 1024;
 #include <highly_experimental/iop.h>
 #include <highly_experimental/r3000.h>
 #include <highly_experimental/spu.h>
-#include <highly_experimental/spucore.h>
 #include <highly_experimental/bios.h>
 
 #include <psflib/psf2fs.h>
+
+#include <zlib.h>
+#ifdef OPENPSF_EMBED_OPENBIOS
+// OpenBIOS (res/openbios), compressed with zlib: openbios_zlib[]
+#include "openbios_data.inc"
+#endif
 
 constexpr auto HEBIOS_SIZE = 524288;
 
@@ -340,6 +345,7 @@ static void print_message(void* context, const char* message) noexcept
 
 // Process-wide emulator core state, shared by all Psf instances
 static bool psx_core_was_initialized = false;
+static bool psx_core_plays_psf2 = false;
 static uint8_t bios[HEBIOS_SIZE] = {};
 
 static bool bios_env_is_valid(const char* name) noexcept
@@ -354,6 +360,31 @@ static bool bios_env_is_valid(const char* name) noexcept
 		}
 	}
 	return true;
+}
+
+static bool set_psx_core_bios(std::vector<uint8_t>& temp_bios) noexcept
+{
+	bios_set_image(temp_bios.data(), HEBIOS_SIZE);
+
+	char ps2preboot[2] = {};
+	const bool has_ps2preboot = bios_getenv("ps2preboot", ps2preboot, sizeof(ps2preboot)) == 0;
+	if (!bios_env_is_valid("ps1preboot") || (has_ps2preboot && !bios_env_is_valid("ps2preboot"))) {
+		if (psx_core_was_initialized) {
+			bios_set_image(&bios[0], HEBIOS_SIZE);
+		}
+		else {
+			bios_set_image(nullptr, 0);
+		}
+		return false;
+	}
+
+	memcpy(&bios[0], temp_bios.data(), HEBIOS_SIZE);
+	bios_set_image(&bios[0], HEBIOS_SIZE);
+
+	psx_core_was_initialized = psx_init() == 0;
+	psx_core_plays_psf2 = has_ps2preboot;
+
+	return psx_core_was_initialized;
 }
 
 bool Psf::initialize_psx_core(const char* bios_path) noexcept
@@ -382,24 +413,44 @@ bool Psf::initialize_psx_core(const char* bios_path) noexcept
 		return false;
 	}
 
-	bios_set_image(temp_bios.data(), HEBIOS_SIZE);
+	return set_psx_core_bios(temp_bios);
+}
 
-	if (!bios_env_is_valid("ps1preboot") || !bios_env_is_valid("ps2preboot")) {
-		if (psx_core_was_initialized) {
-			bios_set_image(&bios[0], HEBIOS_SIZE);
-		}
-		else {
-			bios_set_image(nullptr, 0);
-		}
+bool Psf::initialize_psx_core_from_memory(const void* bios_data, size_t bios_size) noexcept
+{
+	if (bios_data == nullptr || bios_size == 0) {
 		return false;
 	}
 
-	memcpy(&bios[0], temp_bios.data(), HEBIOS_SIZE);
-	bios_set_image(&bios[0], HEBIOS_SIZE);
+	std::vector<uint8_t> temp_bios;
+	try {
+		temp_bios.resize(HEBIOS_SIZE);
+	}
+	catch (...) {
+		return false;
+	}
 
-	psx_core_was_initialized = psx_init() == 0;
+	if (bios_size == HEBIOS_SIZE) { // Uncompressed image
+		memcpy(temp_bios.data(), bios_data, HEBIOS_SIZE);
+	} else { // zlib compressed
+		uLongf size = HEBIOS_SIZE;
+		if (static_cast<uLong>(bios_size) != bios_size
+			|| uncompress(temp_bios.data(), &size, static_cast<const Bytef*>(bios_data), static_cast<uLong>(bios_size)) != Z_OK
+			|| size != HEBIOS_SIZE) {
+			return false;
+		}
+	}
 
-	return psx_core_was_initialized;
+	return set_psx_core_bios(temp_bios);
+}
+
+bool Psf::initialize_psx_core_embedded() noexcept
+{
+#ifdef OPENPSF_EMBED_OPENBIOS
+	return initialize_psx_core_from_memory(openbios_zlib, sizeof(openbios_zlib));
+#else
+	return false;
+#endif
 }
 
 struct Psf::Impl
@@ -601,6 +652,11 @@ bool Psf::Impl::open(const char* p_path, bool infinite, int default_length, int 
 
 	if (psf_version > 2) {
 		last_error = "Not a PSF1 or PSF2 file";
+		return false;
+	}
+
+	if (psf_version == 2 && !psx_core_plays_psf2) {
+		last_error = "The BIOS cannot play PSF2 files (they need hebios.bin)";
 		return false;
 	}
 

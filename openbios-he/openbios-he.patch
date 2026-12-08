@@ -1,0 +1,96 @@
+diff --git a/openbios/Makefile b/openbios/Makefile
+index a7422f5..ff9bc41 100644
+--- a/openbios/Makefile
++++ b/openbios/Makefile
+@@ -134,6 +134,10 @@ ifneq ($(FASTBOOT),)
+ BOOT_MODE ?= fast
+ endif
+ 
++ifeq ($(HE_PREBOOT),true)
++CPPFLAGS += -DOPENBIOS_HE_PREBOOT
++endif
++
+ ifeq ($(BOOT_MODE),fast)
+ CPPFLAGS += -DOPENBIOS_BOOT_MODE_NO_SHELL
+ else ifeq ($(BOOT_MODE),psexe)
+diff --git a/openbios/boot/psx.s b/openbios/boot/psx.s
+index 97a9d40..b344ece 100644
+--- a/openbios/boot/psx.s
++++ b/openbios/boot/psx.s
+@@ -73,6 +73,14 @@ _reset:
+ 
+ .ascii "OpenBIOS"
+ 
++/* Highly Experimental environment block, read by HE (PSF player) at 0x80:
++   the boot runs until the CPU reaches ps1preboot (hePrebootLoop, built with
++   HE_PREBOOT=true). he-preboot.py writes the address over the placeholder
++   after linking. */
++henv_start:
++.ascii "Highly Experimental ps1preboot=00000000"
++.space 128 - (. - henv_start)
++
+     .section .text._boot, "ax", @progbits
+     .align 2
+     .global _boot
+diff --git a/openbios/main/main.c b/openbios/main/main.c
+index 4630d01..33ac2f9 100644
+--- a/openbios/main/main.c
++++ b/openbios/main/main.c
+@@ -464,6 +464,11 @@ static void boot(char *systemCnfPath, char *binaryPath) {
+     transportInit();
+     installSio1Tty();
+     monitorMain();
++#elif defined(OPENBIOS_HE_PREBOOT)
++    // Highly Experimental (PSF player) runs the BIOS until the CPU sits on
++    // this loop, then loads the game executable over it. The kernel is
++    // fully set up here; the shell and the CD-ROM boot are never needed.
++    __asm__ volatile(".global hePrebootLoop\nhePrebootLoop:\n b hePrebootLoop\n nop\n");
+ #endif
+     startShell(7);
+ 
+diff --git a/openbios/he-preboot.py b/openbios/he-preboot.py
+new file mode 100644
+index 0000000..0d5571b
+--- /dev/null
++++ b/openbios/he-preboot.py
+@@ -0,0 +1,40 @@
++#!/usr/bin/env python3
++# Writes the preboot address of an OpenBIOS build made with HE_PREBOOT=true
++# into the "Highly Experimental" environment block at 0x80, for openpsf.
++#   he-preboot.py openbios.elf openbios.bin openbios-he.bin
++import struct
++import sys
++
++elf_path, bin_path, out_path = sys.argv[1:4]
++elf = open(elf_path, 'rb').read()
++if elf[:4] != b'\x7fELF' or elf[4] != 1 or elf[5] != 1:
++    sys.exit('not a little-endian ELF32 file')
++
++# Find hePrebootLoop in the symbol table
++shoff, = struct.unpack_from('<I', elf, 0x20)
++shentsize, shnum = struct.unpack_from('<HH', elf, 0x2E)
++sections = [struct.unpack_from('<IIIIIIIIII', elf, shoff + i * shentsize) for i in range(shnum)]
++address = None
++for sh in sections:
++    if sh[1] != 2:  # SHT_SYMTAB
++        continue
++    strtab = sections[sh[6]]
++    for off in range(sh[4], sh[4] + sh[5], 16):
++        name_off, value = struct.unpack_from('<II', elf, off)
++        start = strtab[4] + name_off
++        if elf[start:elf.index(b'\0', start)] == b'hePrebootLoop':
++            address = value
++if address is None:
++    sys.exit('hePrebootLoop not found: build OpenBIOS with HE_PREBOOT=true')
++if address & 0xFFC00000 != 0xBFC00000:
++    sys.exit('hePrebootLoop is not in the ROM: %08X' % address)
++
++rom = bytearray(open(bin_path, 'rb').read())
++if len(rom) != 0x80000:
++    sys.exit('the BIOS must be 512 KiB')
++placeholder = b'Highly Experimental ps1preboot=00000000'
++if rom[0x80:0x80 + len(placeholder)] != placeholder:
++    sys.exit('no environment placeholder at 0x80')
++rom[0x80:0x80 + len(placeholder)] = b'Highly Experimental ps1preboot=%08X' % (address & 0x3FFFFF)
++open(out_path, 'wb').write(rom)
++print('ps1preboot=%08X' % (address & 0x3FFFFF))

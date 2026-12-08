@@ -29,6 +29,16 @@ bool openpsf_initialize_psx_core(const char* bios_path)
 	return Psf::initialize_psx_core(bios_path);
 }
 
+bool openpsf_initialize_psx_core_from_memory(const void* bios_data, size_t bios_size)
+{
+	return Psf::initialize_psx_core_from_memory(bios_data, bios_size);
+}
+
+bool openpsf_initialize_psx_core_embedded(void)
+{
+	return Psf::initialize_psx_core_embedded();
+}
+
 bool openpsf_is_our_path(const char* p_full_path, const char* p_extension)
 {
 	return Psf::is_our_path(p_full_path, p_extension);

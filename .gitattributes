@@ -4,6 +4,7 @@
 
 # Binary files, never converted
 *.bin    binary
+*.zlib   binary
 *.psf    binary
 *.minipsf binary
 *.psf2   binary

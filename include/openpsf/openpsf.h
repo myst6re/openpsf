@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 
@@ -26,6 +27,8 @@ public:
 	};
 
 	OPENPSF_API static bool initialize_psx_core(const char* bios_path) noexcept;
+	OPENPSF_API static bool initialize_psx_core_from_memory(const void* bios_data, size_t bios_size) noexcept;
+	OPENPSF_API static bool initialize_psx_core_embedded() noexcept;
 	OPENPSF_API static bool is_our_path(const char* p_full_path, const char* p_extension) noexcept;
 
 	OPENPSF_API Psf(PsfFlags flags = PsfDefaults, int end_silence_seconds = 5);

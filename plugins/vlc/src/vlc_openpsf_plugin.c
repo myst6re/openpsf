@@ -19,6 +19,7 @@ static inline int poll(struct pollfd *fds, unsigned nfds, int timeout)
 #include <vlc_meta.h>
 #include <vlc_arrays.h>
 #include <vlc_charset.h>
+#include <vlc_dialog.h>
 
 #include <openpsf/openpsf_c.h>
 
@@ -29,6 +30,9 @@ static inline int poll(struct pollfd *fds, unsigned nfds, int timeout)
 
 #define SAMPLES_PER_CHUNK 1024
 #define MAX_CHANNELS 2
+
+// VLC 4 no longer declares demux_sys_t
+typedef struct demux_sys_t demux_sys_t;
 
 struct demux_sys_t {
     PSF *handle;
@@ -50,11 +54,18 @@ vlc_module_begin()
     set_description("PSF decoder VLC plugin using OpenPSF")
     set_capability("demux", 100)
     add_shortcut("psf", "minipsf", "psf2", "minipsf2")
+#ifdef set_category // removed in VLC 4
     set_category(CAT_INPUT)
+#endif
     set_subcategory(SUBCAT_INPUT_DEMUX)
     set_callbacks(Open, Close)
+#ifdef set_category // VLC 3: the last argument is "advanced"
     add_loadfile("openpsf-hebios-path", NULL, "hebios.bin path",
                  "Path of the hebios.bin file. If not specified, will use ./hebios.bin relative to your PSF file", true)
+#else
+    add_loadfile("openpsf-hebios-path", NULL, "hebios.bin path",
+                 "Path of the hebios.bin file. If not specified, will use ./hebios.bin relative to your PSF file")
+#endif
 vlc_module_end()
 
 static const struct {
@@ -76,10 +87,29 @@ static const struct {
  * The emulator core (BIOS image and static tables) is process-wide and is
  * initialized once: reloading it while another file is playing (VLC
  * preparses files in other threads) would modify it under the running
- * emulator. The first valid hebios.bin found is kept.
+ * emulator. The first valid hebios.bin found is kept. Without one, the
+ * BIOS embedded in openpsf (OpenBIOS, PSF1 only) is used.
  */
 static vlc_mutex_t core_lock = VLC_STATIC_MUTEX;
 static bool core_initialized = false;
+static bool core_embedded = false;
+static bool bios_help_shown = false;
+
+static void ShowBiosHelp(demux_t *demux, const char *reason)
+{
+    vlc_mutex_lock(&core_lock);
+    const bool show = !bios_help_shown;
+    bios_help_shown = true;
+    vlc_mutex_unlock(&core_lock);
+
+    if (show) {
+        vlc_dialog_display_error(demux, "OpenPSF: hebios.bin needed",
+            "%s\n\n"
+            "Put hebios.bin next to your PSF files, or set its path in "
+            "Tools > Preferences > Show settings: All > Input / Codecs > "
+            "Demuxers > OpenPSF > \"hebios.bin path\".", reason);
+    }
+}
 
 static bool InitializeCore(demux_t *demux, const char *filepath)
 {
@@ -112,8 +142,16 @@ static bool InitializeCore(demux_t *demux, const char *filepath)
             core_initialized = openpsf_initialize_psx_core(bios_path);
             if (core_initialized) {
                 msg_Dbg(demux, "Using BIOS %s", bios_path);
+            } else {
+                msg_Warn(demux, "No valid BIOS at %s", bios_path);
             }
             free(bios_path);
+        }
+        if (!core_initialized) {
+            core_initialized = core_embedded = openpsf_initialize_psx_core_embedded();
+            if (core_initialized) {
+                msg_Info(demux, "No valid hebios.bin found: using the embedded OpenBIOS (PSF1 only)");
+            }
         }
     }
 
@@ -135,6 +173,7 @@ static int Open(vlc_object_t *obj)
     if (memcmp(peek, "PSF", 3) != 0 || (peek[3] != 0x01 && peek[3] != 0x02)) {
         return VLC_EGENERIC;
     }
+    const bool is_psf2 = peek[3] == 0x02;
 
     char *filepath = vlc_uri2path(demux->s->psz_url);
 
@@ -148,6 +187,7 @@ static int Open(vlc_object_t *obj)
     // VLC paths are UTF-8
     if (!metadata_only && !InitializeCore(demux, filepath)) {
         msg_Err(demux, "Cannot find a valid hebios.bin next to %s", filepath);
+        ShowBiosHelp(demux, "No valid hebios.bin was found to play PSF files.");
         free(filepath);
         return VLC_EGENERIC;
     }
@@ -160,6 +200,9 @@ static int Open(vlc_object_t *obj)
 
     if (!(metadata_only ? openpsf_open_metadata(psf, filepath) : openpsf_open(psf, filepath))) {
         msg_Err(demux, "Cannot open PSF file %s: %s", filepath, openpsf_get_last_error(psf));
+        if (!metadata_only && is_psf2 && core_embedded) {
+            ShowBiosHelp(demux, "PSF2 files need hebios.bin: the BIOS built into the plugin only plays PSF1 files.");
+        }
         openpsf_destroy(psf);
         free(filepath);
         return VLC_EGENERIC;
@@ -326,7 +369,11 @@ static void SetExtraMeta(demux_t *demux, vlc_meta_t *meta)
         char *name = TagToUTF8(demux, sys->handle, tag);
         char *value = TagToUTF8(demux, sys->handle, openpsf_get_tag_value(sys->handle, i));
         if (name != NULL && value != NULL) {
+#ifdef vlc_meta_SetExtra // VLC 4 name
+            vlc_meta_SetExtra(meta, name, value);
+#else
             vlc_meta_AddExtra(meta, name, value);
+#endif
         }
         free(name);
         free(value);
