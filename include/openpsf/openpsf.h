@@ -47,6 +47,13 @@ public:
 	OPENPSF_API const char* get_tag_name(int index) const noexcept;
 	OPENPSF_API const char* get_tag_value(int index) const noexcept;
 	OPENPSF_API int decode(int16_t* data, int sample_count);
+	/*
+	 * Changes tags of a PSF file (count names and values), without opening it: replaced where they are,
+	 * else added; an empty value removes the tag. The other tags are kept as written. The values are
+	 * written as given (add the tag utf8=1 for UTF-8). The file is replaced at once (a temporary file
+	 * next to it).
+	 */
+	OPENPSF_API bool write_tags(const char* p_path, const char* const* tag_names, const char* const* tag_values, int count) noexcept;
 	OPENPSF_API bool rewind() noexcept;
 	OPENPSF_API int get_sample_count() const noexcept;
 	OPENPSF_API int get_sample_rate() const noexcept;

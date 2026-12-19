@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Tag writing without opening the file: `write_tags(path, names, values, count)` (an empty value removes the tag, the other tags are kept as written)
+
+### VLC plugin
+
+- The standard fields (title, artist, album, date, genre, copyright, description, track number, encoded by) can be saved from Tools > Media Information, in the encoding of the file (UTF-8, else CP1252)
+
 ## [2.2.0] - 2026-12-08
 
 ### Added

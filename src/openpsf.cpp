@@ -14,7 +14,9 @@
 #include <iterator>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
+#include <sys/stat.h>
 
 #ifdef _MSC_VER
 #define strcasecmp _stricmp
@@ -290,6 +292,202 @@ static FILE* open_binary_file(const char* path) noexcept
 #else
 	return fopen(path, "rb");
 #endif
+}
+
+#ifdef _WIN32
+// UTF-8 path to UTF-16, false when not valid UTF-8 (the path is then in the ANSI code page)
+static bool to_wide(const char* path, std::vector<wchar_t>& wide)
+{
+	const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, nullptr, 0);
+	if (size <= 0) {
+		return false;
+	}
+	wide.resize(static_cast<size_t>(size));
+	return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide.data(), size) == size;
+}
+#endif
+
+static FILE* create_binary_file(const char* path)
+{
+#ifdef _WIN32
+	std::vector<wchar_t> wide;
+	if (to_wide(path, wide)) {
+		return _wfsopen(wide.data(), L"wb", _SH_DENYWR);
+	}
+	return _fsopen(path, "wb", _SH_DENYWR);
+#else
+	return fopen(path, "wb");
+#endif
+}
+
+// Replaces path by from (same folder), keeping the permissions of path (POSIX)
+static bool replace_file(const char* from, const char* path)
+{
+#ifdef _WIN32
+	std::vector<wchar_t> wide_from, wide_path;
+	if (to_wide(from, wide_from) && to_wide(path, wide_path)) {
+		return MoveFileExW(wide_from.data(), wide_path.data(), MOVEFILE_REPLACE_EXISTING) != 0;
+	}
+	return MoveFileExA(from, path, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+	struct stat st;
+	if (stat(path, &st) == 0) {
+		chmod(from, st.st_mode & 07777);
+	}
+	return rename(from, path) == 0;
+#endif
+}
+
+static void remove_file(const char* path)
+{
+#ifdef _WIN32
+	std::vector<wchar_t> wide;
+	if (to_wide(path, wide)) {
+		_wremove(wide.data());
+		return;
+	}
+#endif
+	remove(path);
+}
+
+static std::string trim(const std::string& s)
+{
+	const char* blanks = " \t";
+	const size_t a = s.find_first_not_of(blanks);
+	if (a == std::string::npos) {
+		return std::string();
+	}
+	return s.substr(a, s.find_last_not_of(blanks) - a + 1);
+}
+
+// Name of a tag line (before '='), trimmed and in lowercase; "" when not a tag
+static std::string tag_line_name(const std::string& line)
+{
+	const size_t eq = line.find('=');
+	if (eq == std::string::npos) {
+		return std::string();
+	}
+	std::string name = trim(line.substr(0, eq));
+	std::transform(name.begin(), name.end(), name.begin(),
+		[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	return name;
+}
+
+/*
+ * Changes tags of a PSF file: replaced where they are, else added; an empty value removes the
+ * tag. The other tags are kept as written (lines ending with "\n"). nullptr, else the error.
+ */
+static const char* write_psf_tags(const char* path, const std::vector<std::pair<std::string, std::string>>& tags)
+{
+	for (const auto& t : tags) {
+		if (trim(t.first).empty() || t.first.find_first_of("=\r\n") != std::string::npos) {
+			return "Invalid tag name";
+		}
+	}
+
+	std::vector<uint8_t> file;
+	FILE* f = open_binary_file(path);
+	if (f == nullptr) {
+		return "Failed to open file";
+	}
+	uint8_t buffer[65536];
+	size_t n;
+	while ((n = fread(buffer, 1, sizeof(buffer), f)) > 0) {
+		file.insert(file.end(), buffer, buffer + n);
+	}
+	const bool read_error = ferror(f) != 0;
+	fclose(f);
+	if (read_error) {
+		return "Failed to read file";
+	}
+	if (file.size() < 16 || memcmp(file.data(), "PSF", 3) != 0) {
+		return "Not a PSF file";
+	}
+	auto u32 = [&file](size_t o) {
+		return static_cast<uint64_t>(file[o]) | (static_cast<uint64_t>(file[o + 1]) << 8)
+			| (static_cast<uint64_t>(file[o + 2]) << 16) | (static_cast<uint64_t>(file[o + 3]) << 24);
+	};
+	const uint64_t tags_start = 16 + u32(4) + u32(8);
+	if (tags_start > file.size()) {
+		return "Truncated PSF file";
+	}
+	const size_t start_of_tags = static_cast<size_t>(tags_start);
+	const bool has_tags = file.size() - start_of_tags >= 5 && memcmp(&file[start_of_tags], "[TAG]", 5) == 0;
+	if (!has_tags && file.size() != start_of_tags) {
+		return "Unknown data after the program";
+	}
+
+	// The lines of the tags ("\n" or "\r" ends a line, as psflib reads them)
+	std::vector<std::string> lines;
+	if (has_tags) {
+		const std::string text(file.begin() + static_cast<long>(start_of_tags) + 5, file.end());
+		size_t start = 0;
+		while (start < text.size()) {
+			size_t end = text.find_first_of("\r\n", start);
+			if (end == std::string::npos) {
+				end = text.size();
+			}
+			if (end > start) {
+				lines.push_back(text.substr(start, end - start));
+			}
+			start = end + 1;
+		}
+	}
+	for (const auto& t : tags) {
+		std::string name = trim(t.first);
+		std::transform(name.begin(), name.end(), name.begin(),
+			[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		// Replaced where it was, else added at the end; a multi-line value is one line per line
+		size_t position = lines.size();
+		for (size_t i = lines.size(); i-- > 0;) {
+			if (tag_line_name(lines[i]) == name) {
+				lines.erase(lines.begin() + static_cast<long>(i));
+				position = i;
+			}
+		}
+		position = std::min(position, lines.size());
+		size_t start = 0;
+		while (start < t.second.size()) {
+			size_t end = t.second.find_first_of("\r\n", start);
+			if (end == std::string::npos) {
+				end = t.second.size();
+			}
+			if (end > start) {
+				lines.insert(lines.begin() + static_cast<long>(position++), name + "=" + t.second.substr(start, end - start));
+			}
+			start = end + 1;
+		}
+	}
+
+	std::string text;
+	for (const std::string& line : lines) {
+		if (!trim(line).empty()) {
+			text += line + "\n";
+		}
+	}
+	file.resize(start_of_tags);
+	if (!text.empty()) {
+		const char tag_marker[] = "[TAG]";
+		file.insert(file.end(), tag_marker, tag_marker + 5);
+		file.insert(file.end(), text.begin(), text.end());
+	}
+
+	// Written next to the file, then put in its place
+	const std::string temporary = std::string(path) + ".tmp";
+	f = create_binary_file(temporary.c_str());
+	if (f == nullptr) {
+		return "Failed to create the temporary file";
+	}
+	const bool written = fwrite(file.data(), 1, file.size(), f) == file.size();
+	if (fclose(f) != 0 || !written) {
+		remove_file(temporary.c_str());
+		return "Failed to write the temporary file";
+	}
+	if (!replace_file(temporary.c_str(), path)) {
+		remove_file(temporary.c_str());
+		return "Failed to replace the file";
+	}
+	return nullptr;
 }
 
 static void * psf_file_fopen(void * context, const char* uri) noexcept
@@ -1177,6 +1375,38 @@ const char* Psf::get_tag_value(int index) const noexcept
 int Psf::decode(int16_t* data, int sample_count)
 {
 	return impl ? impl->decode(data, sample_count) : -1;
+}
+
+bool Psf::write_tags(const char* p_path, const char* const* tag_names, const char* const* tag_values, int count) noexcept
+{
+	if (!impl) {
+		return false;
+	}
+	try {
+		impl->last_error = "";
+		if (p_path == nullptr || count < 0 || (count > 0 && (tag_names == nullptr || tag_values == nullptr))) {
+			impl->last_error = "Invalid argument";
+			return false;
+		}
+		std::vector<std::pair<std::string, std::string>> tags;
+		for (int i = 0; i < count; ++i) {
+			if (tag_names[i] == nullptr) {
+				impl->last_error = "Invalid argument";
+				return false;
+			}
+			tags.emplace_back(tag_names[i], tag_values[i] != nullptr ? tag_values[i] : "");
+		}
+		const char* error = write_psf_tags(p_path, tags);
+		if (error != nullptr) {
+			impl->last_error = error;
+			return false;
+		}
+		return true;
+	}
+	catch (...) {
+		impl->last_error = "Out of memory";
+		return false;
+	}
 }
 
 bool Psf::rewind() noexcept

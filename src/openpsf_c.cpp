@@ -116,6 +116,12 @@ const char *openpsf_get_tag_value(PSF* self, int index)
 	return self != nullptr ? instance(self)->get_tag_value(index) : nullptr;
 }
 
+bool openpsf_write_tags(PSF* self, const char* p_path, const char* const* tag_names,
+	const char* const* tag_values, int count)
+{
+	return self != nullptr && instance(self)->write_tags(p_path, tag_names, tag_values, count);
+}
+
 int openpsf_decode(PSF* self, int16_t* data, int sample_count)
 {
 	if (self == nullptr) {

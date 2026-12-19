@@ -17,6 +17,7 @@ static inline int poll(struct pollfd *fds, unsigned nfds, int timeout)
 #include <vlc_block.h>
 #include <vlc_url.h>
 #include <vlc_meta.h>
+#include <vlc_input_item.h>
 #include <vlc_arrays.h>
 #include <vlc_charset.h>
 #include <vlc_dialog.h>
@@ -48,6 +49,7 @@ static int Open(vlc_object_t *obj);
 static void Close(vlc_object_t *obj);
 static int Demux(demux_t *demux);
 static int Control(demux_t *demux, int query, va_list args);
+static int WriteMeta(vlc_object_t *obj);
 
 vlc_module_begin()
     set_shortname("OpenPSF")
@@ -65,6 +67,14 @@ vlc_module_begin()
 #else
     add_loadfile("openpsf-hebios-path", NULL, "hebios.bin path",
                  "Path of the hebios.bin file. If not specified, will use ./hebios.bin relative to your PSF file")
+#endif
+    // "Save Metadata" of the media information
+    add_submodule()
+    set_capability("meta writer", 60)
+#ifdef set_callback // VLC 4
+    set_callback(WriteMeta)
+#else
+    set_callbacks(WriteMeta, NULL)
 #endif
 vlc_module_end()
 
@@ -308,10 +318,8 @@ static int Demux(demux_t *demux)
     return VLC_DEMUXER_SUCCESS;
 }
 
-static char *TagToUTF8(demux_t *demux, PSF *psf, const char *value)
+static char *TagToUTF8(PSF *psf, const char *value)
 {
-    VLC_UNUSED(demux);
-
     if (value == NULL || *value == '\0') {
         return NULL;
     }
@@ -339,7 +347,7 @@ static char *TagToUTF8(demux_t *demux, PSF *psf, const char *value)
 static void SetMeta(demux_t *demux, vlc_meta_t *meta, vlc_meta_type_t type, const char *tag)
 {
     demux_sys_t *sys = demux->p_sys;
-    char *value = TagToUTF8(demux, sys->handle, openpsf_get_tag(sys->handle, tag));
+    char *value = TagToUTF8(sys->handle, openpsf_get_tag(sys->handle, tag));
     if (value != NULL) {
         vlc_meta_Set(meta, type, value);
         free(value);
@@ -366,8 +374,8 @@ static void SetExtraMeta(demux_t *demux, vlc_meta_t *meta)
         if (tag == NULL || *tag == '\0' || HasVlcField(tag)) {
             continue;
         }
-        char *name = TagToUTF8(demux, sys->handle, tag);
-        char *value = TagToUTF8(demux, sys->handle, openpsf_get_tag_value(sys->handle, i));
+        char *name = TagToUTF8(sys->handle, tag);
+        char *value = TagToUTF8(sys->handle, openpsf_get_tag_value(sys->handle, i));
         if (name != NULL && value != NULL) {
 #ifdef vlc_meta_SetExtra // VLC 4 name
             vlc_meta_SetExtra(meta, name, value);
@@ -513,4 +521,96 @@ static void Close(vlc_object_t *obj)
         }
         free(sys);
     }
+}
+
+/*
+ * Writes the standard fields that changed (the others are kept as written), in the encoding of the
+ * file: UTF-8 (tag utf8, or every tag in UTF-8), else CP1252
+ */
+static int WriteMeta(vlc_object_t *obj)
+{
+    meta_export_t *export = (meta_export_t *)obj;
+    const char *path = export->psz_file;
+    const char *extension = path != NULL ? strrchr(path, '.') : NULL;
+
+    if (extension == NULL || !openpsf_is_our_path(path, extension + 1)) {
+        return VLC_EGENERIC;
+    }
+
+    PSF *psf = openpsf_create();
+    if (unlikely(psf == NULL)) {
+        return VLC_ENOMEM;
+    }
+    if (!openpsf_open_metadata(psf, path)) {
+        msg_Err(obj, "Cannot open PSF file %s: %s", path, openpsf_get_last_error(psf));
+        openpsf_destroy(psf);
+        return VLC_EGENERIC;
+    }
+
+    const bool has_utf8_tag = *openpsf_get_tag(psf, "utf8") != '\0';
+    bool utf8 = true;
+    for (int i = 0; !has_utf8_tag && i < openpsf_get_tag_count(psf); i++) {
+        if (IsUTF8(openpsf_get_tag_value(psf, i)) == NULL) {
+            utf8 = false;
+            break;
+        }
+    }
+
+    const char *names[ARRAY_SIZE(meta_tags) + 1];
+    const char *values[ARRAY_SIZE(meta_tags) + 1];
+    char *strings[ARRAY_SIZE(meta_tags)];
+    int count = 0;
+    bool non_ascii = false;
+    int ret = VLC_SUCCESS;
+
+    for (size_t i = 0; i < ARRAY_SIZE(meta_tags); i++) {
+        char *value = input_item_GetMeta(export->p_item, meta_tags[i].type);
+        char *current = TagToUTF8(psf, openpsf_get_tag(psf, meta_tags[i].tag));
+        const bool same = strcmp(value != NULL ? value : "", current != NULL ? current : "") == 0;
+        free(current);
+        if (same) {
+            free(value);
+            continue;
+        }
+        if (value != NULL && !utf8) {
+            size_t size;
+            char *converted = ToCharset("CP1252", value, &size);
+            if (converted == NULL) {
+                msg_Err(obj, "Cannot write \"%s\" in the encoding of %s (CP1252)", value, path);
+                free(value);
+                ret = VLC_EGENERIC;
+                break;
+            }
+            free(value);
+            value = converted;
+        }
+        for (const char *c = value; utf8 && c != NULL && *c != '\0'; c++) {
+            non_ascii = non_ascii || (unsigned char)*c >= 0x80;
+        }
+        names[count] = meta_tags[i].tag;
+        values[count] = value != NULL ? value : "";
+        strings[count] = value;
+        count++;
+    }
+
+    if (ret == VLC_SUCCESS && count > 0) {
+        if (non_ascii && !has_utf8_tag) {
+            names[count] = "utf8";
+            values[count] = "1";
+            if (!openpsf_write_tags(psf, path, names, values, count + 1)) {
+                ret = VLC_EGENERIC;
+            }
+        } else if (!openpsf_write_tags(psf, path, names, values, count)) {
+            ret = VLC_EGENERIC;
+        }
+        if (ret != VLC_SUCCESS) {
+            msg_Err(obj, "Cannot write the tags of %s: %s", path, openpsf_get_last_error(psf));
+        }
+    }
+
+    for (int i = 0; i < count; i++) {
+        free(strings[i]);
+    }
+    openpsf_destroy(psf);
+    return ret;
 }

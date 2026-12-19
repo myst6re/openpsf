@@ -51,6 +51,9 @@ typedef struct PSF PSF;
 	OPENPSF_API const char *openpsf_get_tag_name(PSF* self, int index);
 	OPENPSF_API const char *openpsf_get_tag_value(PSF* self, int index);
 	OPENPSF_API int openpsf_decode(PSF* self, int16_t* data, int sample_count);
+	// See Psf::write_tags
+	OPENPSF_API bool openpsf_write_tags(PSF* self, const char* p_path, const char* const* tag_names,
+		const char* const* tag_values, int count);
 	OPENPSF_API bool openpsf_rewind(PSF* self);
 	OPENPSF_API int openpsf_get_sample_count(PSF* self);
 	OPENPSF_API int openpsf_get_sample_rate(PSF* self);
