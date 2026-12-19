@@ -53,9 +53,9 @@ static int WriteMeta(vlc_object_t *obj);
 
 vlc_module_begin()
     set_shortname("OpenPSF")
-    set_description("PSF decoder VLC plugin using OpenPSF")
+    set_description("PSF and AKAO decoder VLC plugin using OpenPSF")
     set_capability("demux", 100)
-    add_shortcut("psf", "minipsf", "psf2", "minipsf2")
+    add_shortcut("psf", "minipsf", "psf2", "minipsf2", "akaom")
 #ifdef set_category // removed in VLC 4
     set_category(CAT_INPUT)
 #endif
@@ -179,11 +179,12 @@ static int Open(vlc_object_t *obj)
         return VLC_EGENERIC;
     }
 
-    // PSF\01 or PSF\02 supported
-    if (memcmp(peek, "PSF", 3) != 0 || (peek[3] != 0x01 && peek[3] != 0x02)) {
+    // PSF\01, PSF\02 or AKAO music "AKM\0" (the instruments, "AKI\0", are not playable)
+    const bool is_akao = memcmp(peek, "AKM", 4) == 0;
+    if (!is_akao && (memcmp(peek, "PSF", 3) != 0 || (peek[3] != 0x01 && peek[3] != 0x02))) {
         return VLC_EGENERIC;
     }
-    const bool is_psf2 = peek[3] == 0x02;
+    const bool is_psf2 = !is_akao && peek[3] == 0x02;
 
     char *filepath = vlc_uri2path(demux->s->psz_url);
 
@@ -194,8 +195,8 @@ static int Open(vlc_object_t *obj)
 
     const bool metadata_only = demux->b_preparsing;
 
-    // VLC paths are UTF-8
-    if (!metadata_only && !InitializeCore(demux, filepath)) {
+    // VLC paths are UTF-8. AKAO songs need no BIOS.
+    if (!metadata_only && !is_akao && !InitializeCore(demux, filepath)) {
         msg_Err(demux, "Cannot find a valid hebios.bin next to %s", filepath);
         ShowBiosHelp(demux, "No valid hebios.bin was found to play PSF files.");
         free(filepath);
@@ -209,7 +210,7 @@ static int Open(vlc_object_t *obj)
     }
 
     if (!(metadata_only ? openpsf_open_metadata(psf, filepath) : openpsf_open(psf, filepath))) {
-        msg_Err(demux, "Cannot open PSF file %s: %s", filepath, openpsf_get_last_error(psf));
+        msg_Err(demux, "Cannot open %s file %s: %s", is_akao ? "AKAO" : "PSF", filepath, openpsf_get_last_error(psf));
         if (!metadata_only && is_psf2 && core_embedded) {
             ShowBiosHelp(demux, "PSF2 files need hebios.bin: the BIOS built into the plugin only plays PSF1 files.");
         }
@@ -523,9 +524,22 @@ static void Close(vlc_object_t *obj)
     }
 }
 
+// "akaom", in any case
+static bool IsAkaoExtension(const char *extension)
+{
+    static const char akaom[] = "akaom";
+    for (size_t i = 0; i < sizeof(akaom); i++) {
+        const char c = extension[i] >= 'A' && extension[i] <= 'Z' ? (char)(extension[i] - 'A' + 'a') : extension[i];
+        if (c != akaom[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /*
  * Writes the standard fields that changed (the others are kept as written), in the encoding of the
- * file: UTF-8 (tag utf8, or every tag in UTF-8), else CP1252
+ * file: UTF-8 (tag utf8, or every tag in UTF-8), else CP1252. AKAO songs are always UTF-8.
  */
 static int WriteMeta(vlc_object_t *obj)
 {
@@ -547,7 +561,8 @@ static int WriteMeta(vlc_object_t *obj)
         return VLC_EGENERIC;
     }
 
-    const bool has_utf8_tag = *openpsf_get_tag(psf, "utf8") != '\0';
+    const bool is_akao = IsAkaoExtension(extension + 1);
+    const bool has_utf8_tag = is_akao || *openpsf_get_tag(psf, "utf8") != '\0';
     bool utf8 = true;
     for (int i = 0; !has_utf8_tag && i < openpsf_get_tag_count(psf); i++) {
         if (IsUTF8(openpsf_get_tag_value(psf, i)) == NULL) {

@@ -42,6 +42,16 @@ target_sources(openpsf
         src/circular_buffer.cpp
         src/openpsf_c.cpp
         src/openpsf.cpp
+        src/akao/akao_container.cpp
+        src/akao/akao_driver.cpp
+        src/akao/ff7/ff7_driver.cpp
+        src/akao/ff7/ff7_tables.cpp
+        src/akao/ff8/ff8_driver.cpp
+        src/akao/ff8/ff8_tables.cpp
+        src/akao/libspu.cpp
+        src/akao/libspu_tables.cpp
+        src/akao/openakao.cpp
+        src/akao/spu_bus.cpp
         $<TARGET_OBJECTS:psflib>
         $<TARGET_OBJECTS:highly_experimental>
 )
@@ -58,6 +68,7 @@ target_sources(openpsf
 target_include_directories(openpsf
     PRIVATE
         src
+        src/akao
         $<TARGET_PROPERTY:psflib,INTERFACE_INCLUDE_DIRECTORIES>
         $<TARGET_PROPERTY:highly_experimental,INTERFACE_INCLUDE_DIRECTORIES>
 )
@@ -123,6 +134,10 @@ if(MSVC)
         PRIVATE
             /W3
     )
+else()
+    # The AKAO code computes as the game: signed integers wrap around on overflow
+    file(GLOB_RECURSE _openpsf_akao_sources CONFIGURE_DEPENDS src/akao/*.cpp)
+    set_source_files_properties(${_openpsf_akao_sources} PROPERTIES COMPILE_OPTIONS -fwrapv)
 endif()
 
 # Installation

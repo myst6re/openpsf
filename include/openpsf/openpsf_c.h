@@ -55,6 +55,18 @@ typedef struct PSF PSF;
 	OPENPSF_API bool openpsf_write_tags(PSF* self, const char* p_path, const char* const* tag_names,
 		const char* const* tag_values, int count);
 	OPENPSF_API bool openpsf_rewind(PSF* self);
+	// AKAO songs (.akaom) only, as Psf::set_tempo() and the others: false or 0 for a PSF file
+	OPENPSF_API bool openpsf_set_tempo(PSF* self, int value, int transition_ms);
+	OPENPSF_API int openpsf_get_tempo(PSF* self);
+	OPENPSF_API bool openpsf_set_pitch(PSF* self, int value, int transition_ms);
+	OPENPSF_API int openpsf_get_pitch(PSF* self);
+	OPENPSF_API bool openpsf_set_track_mask(PSF* self, uint32_t mask);
+	OPENPSF_API uint32_t openpsf_get_track_mask(PSF* self);
+	OPENPSF_API bool openpsf_set_skip_measure(PSF* self, unsigned int measure);
+	OPENPSF_API unsigned int openpsf_get_skip_measure(PSF* self);
+	OPENPSF_API bool openpsf_set_muted_tracks(PSF* self, uint32_t mask);
+	OPENPSF_API uint32_t openpsf_get_muted_tracks(PSF* self);
+	OPENPSF_API uint32_t openpsf_get_song_tracks(PSF* self);
 	OPENPSF_API int openpsf_get_sample_count(PSF* self);
 	OPENPSF_API int openpsf_get_sample_rate(PSF* self);
 	OPENPSF_API int openpsf_get_channel_count(PSF* self);

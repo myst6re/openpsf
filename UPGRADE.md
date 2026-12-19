@@ -1,5 +1,20 @@
 # UPGRADE
 
+## Upgrading from openakao to openpsf
+
+openakao is now part of openpsf: link `openpsf::openpsf` instead of
+`openakao::openakao`. openpsf is now under the GPL-3.0-or-later (was MIT).
+
+| openakao | openpsf |
+|---|---|
+| `openakao/openakao.h`, `OpenAkao` | `openpsf/openpsf.h`, `Psf` |
+| `open_tags()` | `open_metadata()` |
+| Other methods | Same names |
+| `openakao_c.h`, `openakao_*()`, `AKAO*` | `openpsf_c.h`, `openpsf_*()`, `PSF*` |
+| `openakao_open_tags()` | `openpsf_open_metadata()` |
+
+No BIOS is needed for AKAO files. `Psf::NoReverb` also applies to them.
+
 ## Upgrading from openpsf 1.x to 2.0
 
 openpsf 2.0 breaks the API and the ABI.

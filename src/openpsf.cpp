@@ -3,6 +3,7 @@
 /****************************************************************************/
 #include "openpsf/openpsf.h"
 #include "circular_buffer.h"
+#include "akao/openakao.h"
 
 #include <psflib/psflib.h>
 #include <cctype>
@@ -13,6 +14,8 @@
 #include <algorithm>
 #include <iterator>
 #include <map>
+#include <memory>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -292,6 +295,19 @@ static FILE* open_binary_file(const char* path) noexcept
 #else
 	return fopen(path, "rb");
 #endif
+}
+
+// AKAO song (.akaom): played by OpenAkao, not by the PSX core
+static bool is_akao_file(const char* path) noexcept
+{
+	FILE* handle = open_binary_file(path);
+	if (handle == nullptr) {
+		return false;
+	}
+	char magic[4] = {};
+	const size_t read = fread(magic, 1, sizeof(magic), handle);
+	fclose(handle);
+	return read == sizeof(magic) && memcmp(magic, "AKM\0", 4) == 0;
 }
 
 #ifdef _WIN32
@@ -667,6 +683,10 @@ struct Psf::Impl
 	bool is_open;
 	bool metadata_only;
 	psf_file_callbacks psf_file_system;
+	// AKAO song: everything goes to akao
+	bool akao_song;
+	std::unique_ptr<OpenAkao> akao;
+	char akao_error[256]; // Copy of an error of an AKAO player, for last_error
 
 	Impl(PsfFlags flags, int end_silence_seconds);
 	~Impl();
@@ -691,6 +711,9 @@ struct Psf::Impl
 	const char* get_last_status() const noexcept;
 
 	uint8_t open_version(const char* path) noexcept;
+	bool open_akao(const char* p_path, bool tags_only, bool infinite, int default_length, int default_fade);
+	bool check_akao() noexcept;
+	bool akao_result(bool ok, const OpenAkao& player) noexcept;
 	unsigned int ms_to_samples(unsigned int ms) const noexcept;
 	bool render_discarded(unsigned int count, unsigned int& done, int16_t* scratch = nullptr) noexcept;
 	bool skip_frames(unsigned int count, unsigned int& done) noexcept;
@@ -707,7 +730,7 @@ Psf::Impl::Impl(PsfFlags flags, int end_silence_seconds) :
 	song_len(0), fade_len(0),
 	samplerate(0), last_error(""),
 	info_state(psf_info_meta_state()),
-	is_open(false), metadata_only(false)
+	is_open(false), metadata_only(false), akao_song(false), akao_error()
 {
 	sample_buffer = new int16_t[PSF_MAX_SAMPLE_COUNT * PSF_CHANNEL_COUNT];
 }
@@ -729,6 +752,10 @@ Psf::Impl::~Impl()
 
 void Psf::Impl::close() noexcept
 {
+	if (akao_song) {
+		akao->close();
+		akao_song = false;
+	}
 	is_open = false;
 	metadata_only = false;
 	info_state.tags.clear();
@@ -749,9 +776,56 @@ void Psf::Impl::set_file_system() noexcept
 	};
 }
 
+bool Psf::Impl::open_akao(const char* p_path, bool tags_only, bool infinite, int default_length, int default_fade)
+{
+	close();
+	if (akao == nullptr) {
+		akao.reset(new (std::nothrow) OpenAkao());
+		if (akao == nullptr) {
+			last_error = "Out of memory";
+			return false;
+		}
+	}
+	akao->set_reverb(reverb);
+	last_status.clear();
+	const bool opened = tags_only ? akao->open_tags(p_path, default_length, default_fade)
+		: akao->open(p_path, infinite, default_length, default_fade);
+	if (!opened) {
+		return akao_result(false, *akao);
+	}
+	akao_song = true;
+	metadata_only = tags_only;
+	is_open = true;
+	return true;
+}
+
+// Keeps the error of player when ok is false
+bool Psf::Impl::akao_result(bool ok, const OpenAkao& player) noexcept
+{
+	if (!ok) {
+		snprintf(akao_error, sizeof(akao_error), "%s", player.get_last_error());
+		last_error = akao_error;
+	}
+	return ok;
+}
+
+// For the calls that only AKAO songs have
+bool Psf::Impl::check_akao() noexcept
+{
+	last_error = "";
+	if (!akao_song) {
+		last_error = !is_open ? "Not opened" : "Not an AKAO song";
+		return false;
+	}
+	return true;
+}
+
 bool Psf::Impl::open_metadata(const char* p_path, int default_length, int default_fade)
 {
 	last_error = "";
+	if (is_akao_file(p_path)) {
+		return open_akao(p_path, true, false, default_length, default_fade);
+	}
 
 	close();
 
@@ -821,6 +895,9 @@ uint8_t Psf::Impl::open_version(const char* path) noexcept
 bool Psf::Impl::open(const char* p_path, bool infinite, int default_length, int default_fade)
 {
 	last_error = "";
+	if (is_akao_file(p_path)) {
+		return open_akao(p_path, false, infinite, default_length, default_fade);
+	}
 	if (!psx_core_was_initialized) {
 		last_error = "Please initialize PSX Core first";
 		return false;
@@ -954,6 +1031,9 @@ bool Psf::Impl::open(const char* p_path, bool infinite, int default_length, int 
 
 const char *Psf::Impl::get_tag(const char* tag_name) const
 {
+	if (akao_song) {
+		return akao->get_tag(tag_name);
+	}
 	if (tag_name == nullptr) {
 		return "";
 	}
@@ -963,11 +1043,17 @@ const char *Psf::Impl::get_tag(const char* tag_name) const
 
 int Psf::Impl::get_tag_count() const noexcept
 {
+	if (akao_song) {
+		return akao->get_tag_count();
+	}
 	return static_cast<int>(info_state.tags.size());
 }
 
 const char* Psf::Impl::get_tag_name(int index) const noexcept
 {
+	if (akao_song) {
+		return akao->get_tag_name(index);
+	}
 	if (index < 0 || index >= get_tag_count()) {
 		return "";
 	}
@@ -976,6 +1062,9 @@ const char* Psf::Impl::get_tag_name(int index) const noexcept
 
 const char* Psf::Impl::get_tag_value(int index) const noexcept
 {
+	if (akao_song) {
+		return akao->get_tag_value(index);
+	}
 	if (index < 0 || index >= get_tag_count()) {
 		return "";
 	}
@@ -984,21 +1073,33 @@ const char* Psf::Impl::get_tag_value(int index) const noexcept
 
 int Psf::Impl::get_sample_count() const noexcept
 {
+	if (akao_song) {
+		return akao->get_sample_count();
+	}
 	return song_len + fade_len;
 }
 
 int Psf::Impl::get_sample_rate() const noexcept
 {
+	if (akao_song) {
+		return akao->get_sample_rate();
+	}
 	return samplerate;
 }
 
 int Psf::Impl::get_channel_count() const noexcept
 {
+	if (akao_song) {
+		return akao->get_channel_count();
+	}
 	return PSF_CHANNEL_COUNT;
 }
 
 int Psf::Impl::get_bits_per_sample() const noexcept
 {
+	if (akao_song) {
+		return akao->get_bits_per_sample();
+	}
 	return 16;
 }
 
@@ -1015,6 +1116,11 @@ const char* Psf::Impl::get_last_status() const noexcept
 int Psf::Impl::decode(int16_t* data, int sample_count)
 {
 	last_error = "";
+	if (akao_song) {
+		const int written = akao->decode(data, sample_count);
+		akao_result(written >= 0, *akao);
+		return written;
+	}
 	if (!is_open || sample_count < 0) {
 		last_error = !is_open ? "Not opened" : "Negative sample_count";
 		return -1;
@@ -1241,6 +1347,9 @@ int Psf::Impl::decode(int16_t* data, int sample_count)
 bool Psf::Impl::rewind() noexcept
 {
 	last_error = "";
+	if (akao_song) {
+		return akao_result(akao->rewind(), *akao);
+	}
 	if (!is_open) {
 		last_error = "Not opened";
 		return false;
@@ -1269,7 +1378,8 @@ bool Psf::is_our_path(const char* p_full_path, const char* p_extension) noexcept
 		return false;
 	}
 	return !strcasecmp(p_extension, "psf") || !strcasecmp(p_extension, "minipsf") ||
-		!strcasecmp(p_extension, "psf2") || !strcasecmp(p_extension, "minipsf2");
+		!strcasecmp(p_extension, "psf2") || !strcasecmp(p_extension, "minipsf2") ||
+		!strcasecmp(p_extension, "akaom");
 }
 
 bool Psf::Impl::skip_frames(unsigned int count, unsigned int& done) noexcept
@@ -1396,6 +1506,10 @@ bool Psf::write_tags(const char* p_path, const char* const* tag_names, const cha
 			}
 			tags.emplace_back(tag_names[i], tag_values[i] != nullptr ? tag_values[i] : "");
 		}
+		if (is_akao_file(p_path)) {
+			OpenAkao writer;
+			return impl->akao_result(writer.write_tags(p_path, tag_names, tag_values, count), writer);
+		}
 		const char* error = write_psf_tags(p_path, tags);
 		if (error != nullptr) {
 			impl->last_error = error;
@@ -1412,6 +1526,61 @@ bool Psf::write_tags(const char* p_path, const char* const* tag_names, const cha
 bool Psf::rewind() noexcept
 {
 	return impl ? impl->rewind() : false;
+}
+
+bool Psf::set_tempo(int value, int transition_ms) noexcept
+{
+	return impl && impl->check_akao() && impl->akao_result(impl->akao->set_tempo(value, transition_ms), *impl->akao);
+}
+
+int Psf::get_tempo() const noexcept
+{
+	return impl && impl->akao_song ? impl->akao->get_tempo() : 0;
+}
+
+bool Psf::set_pitch(int value, int transition_ms) noexcept
+{
+	return impl && impl->check_akao() && impl->akao_result(impl->akao->set_pitch(value, transition_ms), *impl->akao);
+}
+
+int Psf::get_pitch() const noexcept
+{
+	return impl && impl->akao_song ? impl->akao->get_pitch() : 0;
+}
+
+bool Psf::set_track_mask(uint32_t mask) noexcept
+{
+	return impl && impl->check_akao() && impl->akao_result(impl->akao->set_track_mask(mask), *impl->akao);
+}
+
+uint32_t Psf::get_track_mask() const noexcept
+{
+	return impl && impl->akao_song ? impl->akao->get_track_mask() : 0;
+}
+
+bool Psf::set_skip_measure(unsigned int measure) noexcept
+{
+	return impl && impl->check_akao() && impl->akao_result(impl->akao->set_skip_measure(measure), *impl->akao);
+}
+
+unsigned int Psf::get_skip_measure() const noexcept
+{
+	return impl && impl->akao_song ? impl->akao->get_skip_measure() : 0;
+}
+
+bool Psf::set_muted_tracks(uint32_t mask) noexcept
+{
+	return impl && impl->check_akao() && impl->akao_result(impl->akao->set_muted_tracks(mask), *impl->akao);
+}
+
+uint32_t Psf::get_muted_tracks() const noexcept
+{
+	return impl && impl->akao_song ? impl->akao->get_muted_tracks() : 0;
+}
+
+uint32_t Psf::get_song_tracks() const noexcept
+{
+	return impl && impl->akao_song ? impl->akao->get_song_tracks() : 0;
 }
 
 int Psf::get_sample_count() const noexcept

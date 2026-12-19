@@ -138,6 +138,94 @@ bool openpsf_rewind(PSF* self)
 	return instance(self)->rewind();
 }
 
+bool openpsf_set_tempo(PSF* self, int value, int transition_ms)
+{
+	if (self == nullptr) {
+		return false;
+	}
+	return instance(self)->set_tempo(value, transition_ms);
+}
+
+int openpsf_get_tempo(PSF* self)
+{
+	if (self == nullptr) {
+		return 0;
+	}
+	return instance(self)->get_tempo();
+}
+
+bool openpsf_set_pitch(PSF* self, int value, int transition_ms)
+{
+	if (self == nullptr) {
+		return false;
+	}
+	return instance(self)->set_pitch(value, transition_ms);
+}
+
+int openpsf_get_pitch(PSF* self)
+{
+	if (self == nullptr) {
+		return 0;
+	}
+	return instance(self)->get_pitch();
+}
+
+bool openpsf_set_track_mask(PSF* self, uint32_t mask)
+{
+	if (self == nullptr) {
+		return false;
+	}
+	return instance(self)->set_track_mask(mask);
+}
+
+uint32_t openpsf_get_track_mask(PSF* self)
+{
+	if (self == nullptr) {
+		return 0;
+	}
+	return instance(self)->get_track_mask();
+}
+
+bool openpsf_set_skip_measure(PSF* self, unsigned int measure)
+{
+	if (self == nullptr) {
+		return false;
+	}
+	return instance(self)->set_skip_measure(measure);
+}
+
+unsigned int openpsf_get_skip_measure(PSF* self)
+{
+	if (self == nullptr) {
+		return 0;
+	}
+	return instance(self)->get_skip_measure();
+}
+
+bool openpsf_set_muted_tracks(PSF* self, uint32_t mask)
+{
+	if (self == nullptr) {
+		return false;
+	}
+	return instance(self)->set_muted_tracks(mask);
+}
+
+uint32_t openpsf_get_muted_tracks(PSF* self)
+{
+	if (self == nullptr) {
+		return 0;
+	}
+	return instance(self)->get_muted_tracks();
+}
+
+uint32_t openpsf_get_song_tracks(PSF* self)
+{
+	if (self == nullptr) {
+		return 0;
+	}
+	return instance(self)->get_song_tracks();
+}
+
 int openpsf_get_sample_count(PSF* self)
 {
 	if (self == nullptr) {
