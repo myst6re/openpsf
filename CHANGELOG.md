@@ -2,13 +2,25 @@
 
 ## [Unreleased]
 
+### Changed
+
+- License: GPL-3.0-or-later (was MIT), as Highly Experimental and the AKAO code built into the library
+
 ### Added
 
 - Tag writing without opening the file: `write_tags(path, names, values, count)` (an empty value removes the tag, the other tags are kept as written)
+- AKAO songs (`.akaom`, Final Fantasy VII and VIII, formerly OpenAKAO): opened as PSF files, with no BIOS, see `docs/akao-file-format.md`
+- AKAO controls: `set_tempo()`, `set_pitch()`, `set_track_mask()`, `set_skip_measure()`, `set_muted_tracks()`, their getters and `get_song_tracks()` (false or 0 for a PSF file), also in the C API (`openpsf_set_tempo()`...)
+- `tools/akaopack.py` and `tools/minipsf2akaom.sh` to make AKAO files
 
 ### VLC plugin
 
+- Plays the AKAO songs (`.akaom`), no BIOS needed
 - The standard fields (title, artist, album, date, genre, copyright, description, track number, encoded by) can be saved from Tools > Media Information, in the encoding of the file (UTF-8, else CP1252)
+
+### DeaDBeeF plugin
+
+- New: plays the PSF files and the AKAO songs, tags read and written in the encoding of the file; AKAO tempo, pitch and tracks, and a GTK 3 widget choosing the tracks
 
 ## [2.2.0] - 2026-12-08
 

@@ -11,6 +11,8 @@
 *.minipsf2 binary
 *.psflib binary
 *.psf2lib binary
+*.akaom  binary
+*.akaoi  binary
 *.zip    binary
 *.png    binary
 *.ico    binary

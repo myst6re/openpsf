@@ -1,6 +1,7 @@
 # OpenPSF
 
-Tiny lib to stream PSF files (PlayStation Midi).
+Tiny lib to stream PSF files (PlayStation Midi) and AKAO files (Squaresoft
+music on PS1).
 
 C++ API is defined in openpsf.h and C API is defined in openpsf_c.h.
 
@@ -36,6 +37,42 @@ for (;;) {
 }
 psf.close();
 ```
+
+## AKAO files
+
+An AKAO song (`.akaom`) holds the data of a PSF: the sequence and its instrument
+banks (`.akaoi`, next to it), without the code of the game. The drivers of the
+games are in `src/akao`. `Psf` opens them as PSF files, no BIOS needed:
+
+```cpp
+Psf psf;
+psf.open("/path/to/file.akaom");
+psf.set_tempo(40); // As the game does: tempo, pitch, track mask, measure skip, muted tracks
+```
+
+These controls return false for a PSF file. See
+[docs/akao-file-format.md](docs/akao-file-format.md) for the formats;
+`tools/akaopack.py` makes them from the game files or from PSF rips.
+
+Supported games:
+ - Final Fantasy VII
+ - Final Fantasy VIII
+
+## Plugins
+
+Built apart against an installed OpenPSF (`-DCMAKE_PREFIX_PATH=<openpsf prefix>`), they
+play PSF files and AKAO songs:
+
+ - `plugins/vlc`: VLC 3 and 4 demuxer
+ - `plugins/deadbeef`: DeaDBeeF decoder (`-DDEADBEEF_INCLUDE_DIR=<folder of deadbeef/deadbeef.h>`),
+   with tempo and pitch settings and the field "akao tracks" for AKAO songs, plus a GTK 3 widget
+   choosing the tracks of the playing AKAO song
+
+## License
+
+GNU General Public License version 3 or later, see [LICENSE](LICENSE).
+The embedded OpenBIOS is under the MIT License, see
+[openbios-he/LICENSE-OpenBIOS](openbios-he/LICENSE-OpenBIOS).
 
 ## Credits
 

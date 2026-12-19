@@ -203,10 +203,185 @@ jobs:
         name: artifact-vlc-openpsf-plugin-win64
         path: vlc-openpsf-plugin-*.zip
 
+  deadbeef_plugin_linux:
+    name: DeaDBeeF plugins - Linux x86_64
+    runs-on: ubuntu-24.04
+
+    env:
+      DEADBEEF_VERSION: 1.10.4
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: recursive
+
+    # deadbeef.h and gtkui_api.h, not packaged by the distributions
+    - name: Get the DeaDBeeF headers
+      uses: actions/checkout@v7
+      with:
+        repository: DeaDBeeF-Player/deadbeef
+        ref: ${{ env.DEADBEEF_VERSION }}
+        path: deadbeef-src
+        sparse-checkout: |
+          include/deadbeef/deadbeef.h
+          plugins/gtkui/gtkui_api.h
+        sparse-checkout-cone-mode: false
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          ninja-build pkg-config zlib1g-dev libgtk-3-dev
+
+    - name: Build openpsf
+      run: |
+        cmake -S . -B build-lib -G Ninja -DCMAKE_BUILD_TYPE=Release
+        cmake --build build-lib -j4
+        cmake --install build-lib --prefix "$PWD/openpsf-prefix"
+        OPENPSF_VERSION=$(grep '^CMAKE_PROJECT_VERSION:STATIC=' build-lib/CMakeCache.txt | cut -d= -f2)
+        echo "OPENPSF_VERSION=$OPENPSF_VERSION" >> "$GITHUB_ENV"
+
+    - name: Build the DeaDBeeF plugins
+      run: |
+        mkdir -p deadbeef-sdk/deadbeef
+        cp deadbeef-src/include/deadbeef/deadbeef.h deadbeef-src/plugins/gtkui/gtkui_api.h deadbeef-sdk/deadbeef/
+        cmake -S plugins/deadbeef -B build-deadbeef -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_PREFIX_PATH="$PWD/openpsf-prefix" \
+          -DDEADBEEF_INCLUDE_DIR="$PWD/deadbeef-sdk"
+        cmake --build build-deadbeef
+
+    - name: Check the DeaDBeeF plugins
+      run: |
+        for plugin in ddb_openpsf ddb_openpsf_gtk3; do
+          file="build-deadbeef/${plugin}.so"
+          test -f "$file" || { echo "::error::$file not built"; exit 1; }
+          # Only the entry point is exported
+          exports=$(nm -D --defined-only "$file" | awk '$2 == "T" { print $3 }')
+          if [ "$exports" != "${plugin}_load" ]; then
+            echo "::error::$file exports: $exports"
+            exit 1
+          fi
+          ldd "$file"
+        done
+        # Loadable, all its symbols resolved (as DeaDBeeF loads it)
+        python3 -c '
+        import ctypes, os, sys
+        for plugin in ("ddb_openpsf", "ddb_openpsf_gtk3"):
+            lib = ctypes.CDLL(os.path.abspath("build-deadbeef/%s.so" % plugin), mode=os.RTLD_NOW)
+            getattr(lib, plugin + "_load")
+            print(plugin, "loaded")
+        '
+
+    - name: Create archive
+      run: |
+        tar -C build-deadbeef -czf "deadbeef-openpsf-plugins-${OPENPSF_VERSION}-linux-x86_64.tar.gz" \
+          ddb_openpsf.so ddb_openpsf_gtk3.so
+
+    - name: Upload
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: artifact-deadbeef-openpsf-plugins-linux-x86_64
+        path: deadbeef-openpsf-plugins-*.tar.gz
+
+  deadbeef_plugin_windows:
+    name: DeaDBeeF plugins - Windows x64 (MinGW, UCRT)
+    runs-on: windows-latest
+
+    env:
+      DEADBEEF_VERSION: 1.10.4
+
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: recursive
+
+    - name: Get the DeaDBeeF headers
+      uses: actions/checkout@v7
+      with:
+        repository: DeaDBeeF-Player/deadbeef
+        ref: ${{ env.DEADBEEF_VERSION }}
+        path: deadbeef-src
+        sparse-checkout: |
+          include/deadbeef/deadbeef.h
+          plugins/gtkui/gtkui_api.h
+        sparse-checkout-cone-mode: false
+
+    # UCRT as DeaDBeeF 1.10, with the GTK 3 that DeaDBeeF ships
+    - name: Set up MSYS2
+      uses: msys2/setup-msys2@v2.34.0
+      with:
+        msystem: UCRT64
+        update: true
+        install: >-
+          mingw-w64-ucrt-x86_64-gcc
+          mingw-w64-ucrt-x86_64-cmake
+          mingw-w64-ucrt-x86_64-ninja
+          mingw-w64-ucrt-x86_64-pkgconf
+          mingw-w64-ucrt-x86_64-gtk3
+          p7zip
+
+    - name: Build openpsf
+      run: |
+        cmake -S . -B build-lib -G Ninja -DCMAKE_BUILD_TYPE=Release -DPSFLIB_EXTERNAL_ZLIB=OFF
+        cmake --build build-lib -j4
+        cmake --install build-lib --prefix "$(cygpath -m "$PWD/openpsf-prefix")"
+        OPENPSF_VERSION=$(grep '^CMAKE_PROJECT_VERSION:STATIC=' build-lib/CMakeCache.txt | cut -d= -f2)
+        echo "OPENPSF_VERSION=$OPENPSF_VERSION" >> "$GITHUB_ENV"
+
+    - name: Build the DeaDBeeF plugins
+      run: |
+        mkdir -p deadbeef-sdk/deadbeef
+        cp deadbeef-src/include/deadbeef/deadbeef.h deadbeef-src/plugins/gtkui/gtkui_api.h deadbeef-sdk/deadbeef/
+        cmake -S plugins/deadbeef -B build-deadbeef -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_PREFIX_PATH="$(cygpath -m "$PWD/openpsf-prefix")" \
+          -DDEADBEEF_INCLUDE_DIR="$(cygpath -m "$PWD/deadbeef-sdk")"
+        cmake --build build-deadbeef
+
+    - name: Check the DeaDBeeF plugin dependencies
+      run: |
+        for plugin in ddb_openpsf ddb_openpsf_gtk3; do
+          file="build-deadbeef/${plugin}.dll"
+          test -f "$file" || { echo "::error::$file not built"; exit 1; }
+          echo "$file:"
+          objdump -p "$file" | grep "DLL Name"
+          objdump -p "$file" | grep -qw "${plugin}_load" || { echo "::error::$file does not export ${plugin}_load"; exit 1; }
+          # No MinGW runtime nor zlib DLL to ship
+          if objdump -p "$file" | grep -iE "DLL Name: (libstdc|libgcc|libwinpthread|zlib|libz)"; then
+            echo "::error::$file depends on a DLL that DeaDBeeF does not provide"
+            exit 1
+          fi
+          # UCRT as DeaDBeeF: gtkui frees the widget with its free()
+          if objdump -p "$file" | grep -iE "DLL Name: msvcrt\.dll" \
+              || ! objdump -p "$file" | grep -qiE "DLL Name: (ucrtbase|api-ms-win-crt)"; then
+            echo "::error::$file does not use the UCRT"
+            exit 1
+          fi
+        done
+        # The decoder: system DLLs only
+        if objdump -p build-deadbeef/ddb_openpsf.dll | grep -iE "DLL Name: lib"; then
+          echo "::error::ddb_openpsf.dll depends on a library DLL"
+          exit 1
+        fi
+
+    - name: Create zip
+      run: |
+        cd build-deadbeef
+        7z a -bso0 "../deadbeef-openpsf-plugins-${OPENPSF_VERSION}-win64.zip" ddb_openpsf.dll ddb_openpsf_gtk3.dll
+
+    - name: Upload
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: artifact-deadbeef-openpsf-plugins-win64
+        path: deadbeef-openpsf-plugins-*.zip
+
   release:
     name: Publish the release
     if: github.event_name == 'create' && github.event.ref_type == 'tag'
-    needs: [ windows_lib, linux_lib, vlc_plugin_linux, vlc_plugin_windows ]
+    needs: [ windows_lib, linux_lib, vlc_plugin_linux, vlc_plugin_windows, deadbeef_plugin_linux, deadbeef_plugin_windows ]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

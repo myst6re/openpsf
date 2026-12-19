@@ -34,7 +34,14 @@ if(NOT PSFLIB_ZLIB_TARGET)
 endif()
 add_subdirectory("highly_experimental")
 
-add_library(openpsf)
+option(OPENPSF_SHARED_OBJECT "Use Shared Object" OFF)
+
+if(OPENPSF_SHARED_OBJECT)
+    add_library(openpsf OBJECT)
+else()
+    add_library(openpsf)
+endif()
+
 add_library(openpsf::openpsf ALIAS openpsf)
 
 target_sources(openpsf
@@ -42,9 +49,28 @@ target_sources(openpsf
         src/circular_buffer.cpp
         src/openpsf_c.cpp
         src/openpsf.cpp
-        $<TARGET_OBJECTS:psflib>
-        $<TARGET_OBJECTS:highly_experimental>
+        src/akao/akao_container.cpp
+        src/akao/akao_driver.cpp
+        src/akao/ff7/ff7_driver.cpp
+        src/akao/ff7/ff7_tables.cpp
+        src/akao/ff8/ff8_driver.cpp
+        src/akao/ff8/ff8_tables.cpp
+        src/akao/libspu.cpp
+        src/akao/libspu_tables.cpp
+        src/akao/openakao.cpp
+        src/akao/spu_bus.cpp
 )
+
+# An object library cannot hold other objects: they go to its targets
+set(_openpsf_objects $<TARGET_OBJECTS:psflib> $<TARGET_OBJECTS:highly_experimental>)
+if(TARGET psflib_zlib)
+    list(APPEND _openpsf_objects $<TARGET_OBJECTS:psflib_zlib>)
+endif()
+if(OPENPSF_SHARED_OBJECT)
+    target_sources(openpsf INTERFACE ${_openpsf_objects})
+else()
+    target_sources(openpsf PRIVATE ${_openpsf_objects})
+endif()
 
 target_sources(openpsf
     PUBLIC
@@ -58,12 +84,16 @@ target_sources(openpsf
 target_include_directories(openpsf
     PRIVATE
         src
+        src/akao
         $<TARGET_PROPERTY:psflib,INTERFACE_INCLUDE_DIRECTORIES>
         $<TARGET_PROPERTY:highly_experimental,INTERFACE_INCLUDE_DIRECTORIES>
 )
 
 if(TARGET psflib_zlib)
-    target_sources(openpsf PRIVATE $<TARGET_OBJECTS:psflib_zlib>)
+    set(OPENPSF_NEEDS_ZLIB OFF)
+elseif(OPENPSF_SHARED_OBJECT)
+    # The targets of the objects link zlib
+    target_link_libraries(openpsf PRIVATE ${PSFLIB_ZLIB_TARGET} INTERFACE $<LINK_ONLY:${PSFLIB_ZLIB_TARGET}>)
     set(OPENPSF_NEEDS_ZLIB OFF)
 else()
     target_link_libraries(openpsf PRIVATE $<BUILD_INTERFACE:${PSFLIB_ZLIB_TARGET}>)
@@ -98,7 +128,8 @@ if(TARGET psflib_zlib)
     target_compile_definitions(openpsf PRIVATE $<TARGET_PROPERTY:psflib_zlib,INTERFACE_COMPILE_DEFINITIONS>)
 endif()
 
-if(BUILD_SHARED_LIBS)
+# Objects in another library: nothing exported or imported
+if(BUILD_SHARED_LIBS AND NOT OPENPSF_SHARED_OBJECT)
     target_compile_definitions(openpsf
         PRIVATE
             OPENPSF_EXPORTS
@@ -123,46 +154,52 @@ if(MSVC)
         PRIVATE
             /W3
     )
+else()
+    # The AKAO code computes as the game: signed integers wrap around on overflow
+    file(GLOB_RECURSE _openpsf_akao_sources CONFIGURE_DEPENDS src/akao/*.cpp)
+    set_source_files_properties(${_openpsf_akao_sources} PROPERTIES COMPILE_OPTIONS -fwrapv)
 endif()
 
 # Installation
 
-include(GNUInstallDirs)
-include(CMakePackageConfigHelpers)
+if(NOT OPENPSF_SHARED_OBJECT)
+    include(GNUInstallDirs)
+    include(CMakePackageConfigHelpers)
 
-install(TARGETS openpsf
-    EXPORT openpsfTargets
-    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-    FILE_SET HEADERS DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-)
+    install(TARGETS openpsf
+        EXPORT openpsfTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        FILE_SET HEADERS DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    )
 
-install(EXPORT openpsfTargets
-    FILE openpsfTargets.cmake
-    NAMESPACE openpsf::
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/openpsf
-)
+    install(EXPORT openpsfTargets
+        FILE openpsfTargets.cmake
+        NAMESPACE openpsf::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/openpsf
+    )
 
-install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
-if(OPENPSF_EMBED_OPENBIOS)
-    install(FILES openbios-he/LICENSE-OpenBIOS DESTINATION ${CMAKE_INSTALL_DOCDIR})
+    install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
+    if(OPENPSF_EMBED_OPENBIOS)
+        install(FILES openbios-he/LICENSE-OpenBIOS DESTINATION ${CMAKE_INSTALL_DOCDIR})
+    endif()
+
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/openpsfConfigVersion.cmake"
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMajorVersion
+    )
+
+    configure_package_config_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/openpsfConfig.cmake.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/openpsfConfig.cmake"
+        INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/openpsf
+    )
+
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/openpsfConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/openpsfConfigVersion.cmake"
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/openpsf
+    )
 endif()
-
-write_basic_package_version_file(
-    "${CMAKE_CURRENT_BINARY_DIR}/openpsfConfigVersion.cmake"
-    VERSION ${PROJECT_VERSION}
-    COMPATIBILITY SameMajorVersion
-)
-
-configure_package_config_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/openpsfConfig.cmake.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/openpsfConfig.cmake"
-    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/openpsf
-)
-
-install(FILES
-    "${CMAKE_CURRENT_BINARY_DIR}/openpsfConfig.cmake"
-    "${CMAKE_CURRENT_BINARY_DIR}/openpsfConfigVersion.cmake"
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/openpsf
-)
