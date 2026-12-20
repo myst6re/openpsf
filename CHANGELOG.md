@@ -5,6 +5,7 @@
 ### Changed
 
 - License: GPL-3.0-or-later (was MIT), as Highly Experimental and the AKAO code built into the library
+- `open()` of a PSF file loads the embedded OpenBIOS when no BIOS was given (PSF1 only)
 
 ### Added
 

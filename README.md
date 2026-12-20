@@ -16,11 +16,11 @@ cmake --install .build --prefix .deploy
 
 ## Usage
 
-OpenPSF needs a `hebios.bin` to work.
-Or you can use OpenBIOS for PSF1 (not PSF2!) (see [./openbios-he](./openbios-he/README.md)).
+PSF2 files need a `hebios.bin`. PSF1 files also play with OpenBIOS (see
+[./openbios-he](./openbios-he/README.md)), loaded by the first `open()` when no BIOS was given.
 
 ```cpp
-Psf::initialize_psx_core_embedded(); // Or Psf::initialize_psx_core("/path/to/hebios.bin");
+Psf::initialize_psx_core("/path/to/hebios.bin"); // Optional for PSF1
 Psf psf;
 psf.open("/path/to/file.minipsf");
 int sample_count = 1024;

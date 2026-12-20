@@ -12,9 +12,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 #include <utility>
@@ -548,7 +550,7 @@ static void print_message(void* context, const char* message) noexcept
 }
 
 // Process-wide emulator core state, shared by all Psf instances
-static bool psx_core_was_initialized = false;
+static std::atomic<bool> psx_core_was_initialized(false);
 static bool psx_core_plays_psf2 = false;
 static uint8_t bios[HEBIOS_SIZE] = {};
 
@@ -655,6 +657,21 @@ bool Psf::initialize_psx_core_embedded() noexcept
 #else
 	return false;
 #endif
+}
+
+// Embedded BIOS when no BIOS was given before the first PSF file, once for all threads
+static bool initialize_psx_core_on_demand() noexcept
+{
+	static std::mutex mutex;
+	try {
+		std::lock_guard<std::mutex> lock(mutex);
+		if (!psx_core_was_initialized) {
+			Psf::initialize_psx_core_embedded();
+		}
+	}
+	catch (...) {
+	}
+	return psx_core_was_initialized;
 }
 
 struct Psf::Impl
@@ -898,7 +915,7 @@ bool Psf::Impl::open(const char* p_path, bool infinite, int default_length, int 
 	if (is_akao_file(p_path)) {
 		return open_akao(p_path, false, infinite, default_length, default_fade);
 	}
-	if (!psx_core_was_initialized) {
+	if (!psx_core_was_initialized && !initialize_psx_core_on_demand()) {
 		last_error = "Please initialize PSX Core first";
 		return false;
 	}
@@ -921,7 +938,7 @@ bool Psf::Impl::open(const char* p_path, bool infinite, int default_length, int 
 	}
 
 	if (psf_version == 2 && !psx_core_plays_psf2) {
-		last_error = "The BIOS cannot play PSF2 files (they need hebios.bin)";
+		last_error = "The BIOS cannot play PSF2 files (they need hebios.bin, see initialize_psx_core())";
 		return false;
 	}
 
